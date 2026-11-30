@@ -6,6 +6,18 @@ the background jobs only and answers /healthz. */}}
 {{- $values := $root.Values }}
 {{- $server := eq .component "server" }}
 {{- $worker := has "worker" (splitList "," .roles) }}
+{{- /* The worker pod takes worker.<key> when it is set, even to {} or [], and the top-level value
+when it is null or missing. */}}
+{{- $workerVals := $values.worker | default dict }}
+{{- $pod := dict }}
+{{- range $key := list "resources" "nodeSelector" "tolerations" "affinity" }}
+{{- $v := index $values $key }}
+{{- if and (not $server) (not (kindIs "invalid" (index $workerVals $key))) }}
+{{- $v = index $workerVals $key }}
+{{- end }}
+{{- $_ := set $pod $key $v }}
+{{- end }}
+{{- $emptyDir := $values.emptyDir | default dict }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,7 +26,12 @@ metadata:
     {{- include "seshi.releaseLabels" $root | nindent 4 }}
     app.kubernetes.io/component: {{ .component }}
 spec:
+  {{- if not .omitReplicas }}
   replicas: {{ .replicas }}
+  {{- end }}
+  {{- if and $server (gt (int $values.api.minReadySeconds) 0) }}
+  minReadySeconds: {{ int $values.api.minReadySeconds }}
+  {{- end }}
   {{- if $worker }}
   # Exactly one instance may run the worker, so an upgrade stops the old pod before starting
   # the new one. A pod deleted by hand can still overlap its replacement while it shuts down
@@ -65,8 +82,7 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml $values.podSecurityContext | nindent 8 }}
-      # seshi stops within five seconds of SIGTERM.
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: {{ include "seshi.terminationGracePeriodSeconds" $root }}
       containers:
         - name: seshi
           image: {{ include "seshi.image" $root | quote }}
@@ -109,7 +125,7 @@ spec:
           {{- end }}
           securityContext:
             {{- toYaml $values.securityContext | nindent 12 }}
-          {{- with $values.resources }}
+          {{- with $pod.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -134,28 +150,40 @@ spec:
         # both roles may keep it on the claim; several API pods each rebuild theirs from the
         # bucket, or read the shared LanceDB index there.
         - name: data
-          {{- if and $values.persistence.enabled (eq (int .replicas) 1) $server }}
+          {{- if and $values.persistence.enabled (not (include "seshi.splitRoles" $root)) $server }}
           persistentVolumeClaim:
             claimName: {{ include "seshi.dataClaimName" $root | quote }}
+          {{- else if $emptyDir.dataSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ $emptyDir.dataSizeLimit | quote }}
           {{- else }}
           emptyDir: {}
           {{- end }}
         - name: tmp
+          {{- if $emptyDir.tmpSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ $emptyDir.tmpSizeLimit | quote }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
         {{- with include "seshi.storeVolumes" $root | trim }}{{ . | nindent 8 }}{{ end }}
         {{- with $values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with $values.nodeSelector }}
+      {{- with $pod.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $values.affinity }}
+      {{- with $pod.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $values.tolerations }}
+      {{- with $pod.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and $server $values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml $values.topologySpreadConstraints | nindent 8 }}
       {{- end }}
 {{- end }}

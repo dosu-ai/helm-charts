@@ -112,12 +112,71 @@ app.kubernetes.io/component: server
 {{- fail "store.url: a folder store must be under /data (file:///data/store), the only folder on the claim" }}
 {{- end }}
 {{- end }}
-{{- if gt (int .Values.api.replicas) 1 }}
+{{- if include "seshi.splitRoles" . }}
 {{- if include "seshi.folderStore" . }}
-{{- fail "api.replicas: a folder store lives on one pod's claim; several API pods need a bucket" }}
+{{- fail "api.replicas / api.autoscaling: a folder store lives on one pod's claim; several API pods need a bucket" }}
 {{- end }}
 {{- if .Values.persistence.enabled }}
-{{- fail "api.replicas above 1 with persistence.enabled: one claim cannot serve several API pods, so each keeps /data on an emptyDir" }}
+{{- fail "api.replicas above 1 or api.autoscaling.enabled with persistence.enabled: one claim cannot serve several API pods, so each keeps /data on an emptyDir" }}
+{{- end }}
+{{- $grace := int (include "seshi.terminationGracePeriodSeconds" .) }}
+{{- if gt (add (int .Values.api.drainSeconds) 5) $grace }}
+{{- fail (printf "api.drainSeconds (%d) must leave at least 5 seconds before terminationGracePeriodSeconds (%d)" (int .Values.api.drainSeconds) $grace) }}
+{{- end }}
+{{- end }}
+{{- $hpa := .Values.api.autoscaling | default dict }}
+{{- if $hpa.enabled }}
+{{- range $key := list "minReplicas" "maxReplicas" }}
+{{- $n := index $hpa $key }}
+{{- if or (kindIs "invalid" $n) (lt (int $n) 1) }}
+{{- fail (printf "api.autoscaling.%s must be 1 or more" $key) }}
+{{- end }}
+{{- end }}
+{{- if gt (int $hpa.minReplicas) (int $hpa.maxReplicas) }}
+{{- fail (printf "api.autoscaling.minReplicas (%d) cannot exceed maxReplicas (%d)" (int $hpa.minReplicas) (int $hpa.maxReplicas)) }}
+{{- end }}
+{{- $cpu := index $hpa "targetCPUUtilizationPercentage" }}
+{{- $memory := index $hpa "targetMemoryUtilizationPercentage" }}
+{{- if and (kindIs "invalid" $cpu) (kindIs "invalid" $memory) }}
+{{- fail "api.autoscaling.enabled needs targetCPUUtilizationPercentage or targetMemoryUtilizationPercentage" }}
+{{- end }}
+{{- /* A Utilization target is a share of the pod's requests: without a non-zero request on seshi
+and a matching request (or limit, which Kubernetes copies to requests) on every extra container,
+the HPA cannot calculate utilization. */}}
+{{- $requests := (.Values.resources | default dict).requests | default dict }}
+{{- range $spec := list (dict "target" $cpu "field" "targetCPUUtilizationPercentage" "res" "cpu") (dict "target" $memory "field" "targetMemoryUtilizationPercentage" "res" "memory") }}
+{{- if not (kindIs "invalid" $spec.target) }}
+{{- $raw := index $requests $spec.res }}
+{{- $qty := ternary "" (toString $raw | trim) (kindIs "invalid" $raw) }}
+{{- if regexMatch `^[+-]?0*([.]0*)?([numkMGTPE]|[KMGTPE]i|[eE][+-]?[0-9]+)?$` $qty }}
+{{- fail (printf "api.autoscaling.%s needs resources.requests.%s to be non-zero: the HPA measures %s as a share of the request" $spec.field $spec.res $spec.res) }}
+{{- end }}
+{{- range $i, $ec := $.Values.extraContainers }}
+{{- $ecRes := (get $ec "resources") | default dict }}
+{{- $ecReq := (get $ecRes "requests") | default dict }}
+{{- $ecLim := (get $ecRes "limits") | default dict }}
+{{- $hasReq := and (hasKey $ecReq $spec.res) (not (kindIs "invalid" (index $ecReq $spec.res))) (ne (toString (index $ecReq $spec.res) | trim) "") }}
+{{- $hasLim := and (hasKey $ecLim $spec.res) (not (kindIs "invalid" (index $ecLim $spec.res))) (ne (toString (index $ecLim $spec.res) | trim) "") }}
+{{- if and (not $hasReq) (not $hasLim) }}
+{{- $label := default (printf "#%d" $i) (get $ec "name") }}
+{{- fail (printf "api.autoscaling.%s needs resources.requests.%s (or limits.%s) on extraContainers[%s]: pod-wide HPA utilization requires requests on every container" $spec.field $spec.res $spec.res $label) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $pdb := .Values.podDisruptionBudget | default dict }}
+{{- if $pdb.enabled }}
+{{- $hasMin := not (kindIs "invalid" $pdb.minAvailable) }}
+{{- $hasMax := not (kindIs "invalid" $pdb.maxUnavailable) }}
+{{- if and $hasMin $hasMax }}
+{{- fail "podDisruptionBudget: set either minAvailable or maxUnavailable, not both" }}
+{{- end }}
+{{- if and (not $hasMin) (not $hasMax) }}
+{{- fail "podDisruptionBudget.enabled needs minAvailable or maxUnavailable" }}
+{{- end }}
+{{- if not (include "seshi.splitRoles" .) }}
+{{- fail "podDisruptionBudget.enabled requires api.replicas above 1 or api.autoscaling.enabled" }}
 {{- end }}
 {{- end }}
 {{- $c := .Values.store.credentials }}
@@ -297,6 +356,18 @@ seshi containers mount it. */}}
 
 {{- define "seshi.bootstrapSecretName" -}}
 {{- default (include "seshi.suffixed" (dict "root" . "suffix" "initial-admin")) .Values.bootstrap.secretName }}
+{{- end }}
+
+{{/* The pods' terminationGracePeriodSeconds: 30 when the value is null or missing, as it is in a
+release upgraded from chart 0.2.0 with --reuse-values. */}}
+{{- define "seshi.terminationGracePeriodSeconds" -}}
+{{- $v := .Values.terminationGracePeriodSeconds }}
+{{- if kindIs "invalid" $v }}30{{ else }}{{ int $v }}{{ end }}
+{{- end }}
+
+{{/* Split API and worker into separate Deployments whenever there are multiple API pods or HPA is on. */}}
+{{- define "seshi.splitRoles" -}}
+{{- if or (gt (int .Values.api.replicas) 1) (.Values.api.autoscaling | default dict).enabled }}true{{ end }}
 {{- end }}
 
 {{/* A folder store: file:///data/… or /data/…. */}}
