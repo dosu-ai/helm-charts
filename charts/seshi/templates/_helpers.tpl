@@ -140,13 +140,29 @@ app.kubernetes.io/component: server
 {{- if and (kindIs "invalid" $cpu) (kindIs "invalid" $memory) }}
 {{- fail "api.autoscaling.enabled needs targetCPUUtilizationPercentage or targetMemoryUtilizationPercentage" }}
 {{- end }}
-{{- /* A Utilization target is a share of the pod's requests: without one, the HPA never scales. */}}
+{{- /* A Utilization target is a share of the pod's requests: without a non-zero request on seshi
+and a matching request (or limit, which Kubernetes copies to requests) on every extra container,
+the HPA cannot calculate utilization. */}}
 {{- $requests := (.Values.resources | default dict).requests | default dict }}
-{{- if and (not (kindIs "invalid" $cpu)) (not (index $requests "cpu")) }}
-{{- fail "api.autoscaling.targetCPUUtilizationPercentage needs resources.requests.cpu: the HPA measures CPU as a share of the request" }}
+{{- range $spec := list (dict "target" $cpu "field" "targetCPUUtilizationPercentage" "res" "cpu") (dict "target" $memory "field" "targetMemoryUtilizationPercentage" "res" "memory") }}
+{{- if not (kindIs "invalid" $spec.target) }}
+{{- $raw := index $requests $spec.res }}
+{{- $qty := ternary "" (toString $raw | trim) (kindIs "invalid" $raw) }}
+{{- if regexMatch `^[+-]?0*([.]0*)?([numkMGTPE]|[KMGTPE]i|[eE][+-]?[0-9]+)?$` $qty }}
+{{- fail (printf "api.autoscaling.%s needs resources.requests.%s to be non-zero: the HPA measures %s as a share of the request" $spec.field $spec.res $spec.res) }}
 {{- end }}
-{{- if and (not (kindIs "invalid" $memory)) (not (index $requests "memory")) }}
-{{- fail "api.autoscaling.targetMemoryUtilizationPercentage needs resources.requests.memory: the HPA measures memory as a share of the request" }}
+{{- range $i, $ec := $.Values.extraContainers }}
+{{- $ecRes := (get $ec "resources") | default dict }}
+{{- $ecReq := (get $ecRes "requests") | default dict }}
+{{- $ecLim := (get $ecRes "limits") | default dict }}
+{{- $hasReq := and (hasKey $ecReq $spec.res) (not (kindIs "invalid" (index $ecReq $spec.res))) (ne (toString (index $ecReq $spec.res) | trim) "") }}
+{{- $hasLim := and (hasKey $ecLim $spec.res) (not (kindIs "invalid" (index $ecLim $spec.res))) (ne (toString (index $ecLim $spec.res) | trim) "") }}
+{{- if and (not $hasReq) (not $hasLim) }}
+{{- $label := default (printf "#%d" $i) (get $ec "name") }}
+{{- fail (printf "api.autoscaling.%s needs resources.requests.%s (or limits.%s) on extraContainers[%s]: pod-wide HPA utilization requires requests on every container" $spec.field $spec.res $spec.res $label) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- $pdb := .Values.podDisruptionBudget | default dict }}

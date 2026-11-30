@@ -275,6 +275,28 @@ const REFUSED: { name: string; args: string[]; error: string }[] = [
     error: "needs resources.requests.cpu",
   },
   {
+    name: "a CPU target with a quoted zero CPU request",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set-string",
+      "resources.requests.cpu=0",
+    ],
+    error: "needs resources.requests.cpu to be non-zero",
+  },
+  {
+    name: "a CPU target with a zero millicore CPU request",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set-string",
+      "resources.requests.cpu=0m",
+    ],
+    error: "needs resources.requests.cpu to be non-zero",
+  },
+  {
     name: "a memory target with no memory request",
     args: [
       ...S3,
@@ -286,6 +308,43 @@ const REFUSED: { name: string; args: string[]; error: string }[] = [
       "resources.requests.memory=null",
     ],
     error: "needs resources.requests.memory",
+  },
+  {
+    name: "a memory target with a zero memory request",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set",
+      "api.autoscaling.targetMemoryUtilizationPercentage=80",
+      "--set-string",
+      "resources.requests.memory=0Mi",
+    ],
+    error: "needs resources.requests.memory to be non-zero",
+  },
+  {
+    name: "a CPU target with an extraContainer missing CPU request",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set-json",
+      'extraContainers=[{"name":"sidecar","image":"busybox:1"}]',
+    ],
+    error: "extraContainers[sidecar]",
+  },
+  {
+    name: "a memory target with an extraContainer missing memory request",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set",
+      "api.autoscaling.targetMemoryUtilizationPercentage=80",
+      "--set-json",
+      'extraContainers=[{"name":"sidecar","image":"busybox:1","resources":{"requests":{"cpu":"10m"}}}]',
+    ],
+    error: "extraContainers[sidecar]",
   },
   {
     name: "minReadySeconds at the Deployment's progress deadline",
