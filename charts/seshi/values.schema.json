@@ -116,10 +116,51 @@
       "additionalProperties": false,
       "properties": {
         "replicas": { "type": "integer", "minimum": 1 },
-        "drainSeconds": { "type": "integer", "minimum": 0, "maximum": 25 }
+        "drainSeconds": { "type": "integer", "minimum": 0 },
+        "minReadySeconds": { "type": "integer", "minimum": 0, "maximum": 599 },
+        "autoscaling": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "minReplicas": { "type": "integer", "minimum": 1 },
+            "maxReplicas": { "type": "integer", "minimum": 1 },
+            "targetCPUUtilizationPercentage": {
+              "oneOf": [
+                { "type": "null" },
+                { "type": "integer", "minimum": 1 }
+              ]
+            },
+            "targetMemoryUtilizationPercentage": {
+              "oneOf": [
+                { "type": "null" },
+                { "type": "integer", "minimum": 1 }
+              ]
+            },
+            "behavior": { "type": "object" }
+          }
+        }
+      }
+    },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resources": { "type": ["object", "null"] },
+        "nodeSelector": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/stringMap" }] },
+        "tolerations": { "oneOf": [{ "type": "null" }, { "$ref": "#/definitions/list" }] },
+        "affinity": { "type": ["object", "null"] }
       }
     },
     "persistence": { "$ref": "#/definitions/claim" },
+    "emptyDir": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dataSizeLimit": { "type": "string" },
+        "tmpSizeLimit": { "type": "string" }
+      }
+    },
     "extraEnv": { "$ref": "#/definitions/list" },
     "envFrom": { "$ref": "#/definitions/list" },
     "extraVolumes": { "$ref": "#/definitions/list" },
@@ -191,6 +232,9 @@
     "podSecurityContext": { "type": "object" },
     "securityContext": { "type": "object" },
     "resources": { "type": "object" },
+    "terminationGracePeriodSeconds": {
+      "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 1 }]
+    },
     "probes": {
       "type": "object",
       "additionalProperties": false,
@@ -200,11 +244,33 @@
         "readiness": { "type": "object" }
       }
     },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 },
+            { "type": "string", "pattern": "^(100|[1-9]?[0-9])%$" }
+          ]
+        },
+        "maxUnavailable": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "integer", "minimum": 0 },
+            { "type": "string", "pattern": "^(100|[1-9]?[0-9])%$" }
+          ]
+        }
+      }
+    },
     "podAnnotations": { "$ref": "#/definitions/stringMap" },
     "podLabels": { "$ref": "#/definitions/stringMap" },
     "nodeSelector": { "$ref": "#/definitions/stringMap" },
     "tolerations": { "$ref": "#/definitions/list" },
     "affinity": { "type": "object" },
+    "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } },
     "priorityClassName": { "type": "string" }
   }
 }

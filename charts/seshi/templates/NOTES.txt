@@ -1,6 +1,9 @@
 seshi {{ .Chart.AppVersion }} is starting as {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
 
-{{- if gt (int .Values.api.replicas) 1 }}
+{{- $hpa := .Values.api.autoscaling | default dict }}
+{{- if $hpa.enabled }}
+It runs {{ $hpa.minReplicas }}–{{ $hpa.maxReplicas }} autoscaled API pods (deploy/{{ include "seshi.fullname" . }}) and one worker pod (deploy/{{ include "seshi.suffixed" (dict "root" . "suffix" "worker") }}).
+{{- else if gt (int .Values.api.replicas) 1 }}
 It runs {{ .Values.api.replicas }} API pods (deploy/{{ include "seshi.fullname" . }}) and one worker pod (deploy/{{ include "seshi.suffixed" (dict "root" . "suffix" "worker") }}).
 {{- end }}
 
@@ -38,8 +41,12 @@ Make the store's first admin token{{ if $orgKey }} and org key{{ end }} once, in
 
 A second `admin init` exits 6: the store already has an admin.
 {{- end }}
-{{- if not .Values.persistence.enabled }}
+{{- /* config.search may be null; search.enabled: false must stay false. */}}
+{{- $search := index (.Values.config | default dict) "search" | default dict }}
+{{- $searchEnabled := ternary true (index $search "enabled") (kindIs "invalid" (index $search "enabled")) }}
+{{- $searchBackend := toString (index $search "backend" | default "sqlite") }}
+{{- if and (not .Values.persistence.enabled) $searchEnabled (ne $searchBackend "lance") }}
 
 The search index is on an emptyDir: after each restart, search answers 503 index_building
-until it is rebuilt from the bucket.{{- if eq (int .Values.api.replicas) 1 }} persistence.enabled keeps it.{{- end }}
+until it is rebuilt from the bucket.{{- if not (include "seshi.splitRoles" .) }} persistence.enabled keeps it.{{- end }}
 {{- end }}

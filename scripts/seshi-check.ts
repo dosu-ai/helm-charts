@@ -9,12 +9,22 @@
  * mounted where seshi never looks fails here.
  *
  * It also checks that every pod spec turns Kubernetes' service links off, that the values the
- * chart must refuse fail to render, and, with kubeconform on PATH, the manifests against
- * Kubernetes' schemas.
+ * chart must refuse fail to render, that a release upgraded from 0.2.0 with --reuse-values
+ * renders, that worker.* overrides replace the top-level values, that NOTES.txt renders for
+ * each search setting, and, with kubeconform on PATH, the manifests against Kubernetes'
+ * schemas.
  *
  * Needs helm and docker: bun scripts/seshi-check.ts */
 
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 
@@ -149,6 +159,145 @@ const REFUSED: { name: string; args: string[]; error: string }[] = [
     error: "drainSeconds",
   },
   {
+    name: "autoscaling with a claim",
+    args: [...S3, "--set", "api.autoscaling.enabled=true", "--set", "persistence.enabled=true"],
+    error: "persistence.enabled",
+  },
+  {
+    name: "autoscaling on a folder store",
+    args: [
+      "--set",
+      "store.url=file:///data/store",
+      "--set",
+      "persistence.enabled=true",
+      "--set",
+      "api.autoscaling.enabled=true",
+    ],
+    error: "several API pods need a bucket",
+  },
+  {
+    name: "autoscaling with minReplicas above maxReplicas",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set",
+      "api.autoscaling.minReplicas=5",
+      "--set",
+      "api.autoscaling.maxReplicas=2",
+    ],
+    error: "cannot exceed maxReplicas",
+  },
+  {
+    name: "autoscaling with no utilization target",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set",
+      "api.autoscaling.targetCPUUtilizationPercentage=null",
+      "--set",
+      "api.autoscaling.targetMemoryUtilizationPercentage=null",
+    ],
+    error: "targetCPUUtilizationPercentage or targetMemoryUtilizationPercentage",
+  },
+  {
+    name: "PDB on a single-replica release",
+    args: [...S3, "--set", "podDisruptionBudget.enabled=true"],
+    error: "podDisruptionBudget.enabled requires",
+  },
+  {
+    name: "PDB with both minAvailable and maxUnavailable",
+    args: [
+      ...S3,
+      "--set",
+      "api.replicas=2",
+      "--set",
+      "podDisruptionBudget.enabled=true",
+      "--set",
+      "podDisruptionBudget.minAvailable=1",
+      "--set",
+      "podDisruptionBudget.maxUnavailable=1",
+    ],
+    error: "not both",
+  },
+  {
+    name: "PDB with neither minAvailable nor maxUnavailable",
+    args: [
+      ...S3,
+      "--set",
+      "api.replicas=2",
+      "--set",
+      "podDisruptionBudget.enabled=true",
+      "--set",
+      "podDisruptionBudget.minAvailable=null",
+      "--set",
+      "podDisruptionBudget.maxUnavailable=null",
+    ],
+    error: "podDisruptionBudget.enabled needs",
+  },
+  {
+    name: "autoscaling with minReplicas null",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set",
+      "api.autoscaling.minReplicas=null",
+    ],
+    error: "api.autoscaling.minReplicas must be 1 or more",
+  },
+  {
+    name: "autoscaling with maxReplicas null",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set",
+      "api.autoscaling.maxReplicas=null",
+    ],
+    error: "api.autoscaling.maxReplicas must be 1 or more",
+  },
+  {
+    name: "a CPU target with no CPU request",
+    args: [...S3, "--set", "api.autoscaling.enabled=true", "--set", "resources.requests.cpu=null"],
+    error: "needs resources.requests.cpu",
+  },
+  {
+    name: "a CPU target with an empty CPU request",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set-string",
+      "resources.requests.cpu=",
+    ],
+    error: "needs resources.requests.cpu",
+  },
+  {
+    name: "a memory target with no memory request",
+    args: [
+      ...S3,
+      "--set",
+      "api.autoscaling.enabled=true",
+      "--set",
+      "api.autoscaling.targetMemoryUtilizationPercentage=80",
+      "--set",
+      "resources.requests.memory=null",
+    ],
+    error: "needs resources.requests.memory",
+  },
+  {
+    name: "minReadySeconds at the Deployment's progress deadline",
+    args: [...S3, "--set", "api.minReadySeconds=600"],
+    error: "minReadySeconds",
+  },
+  {
+    name: "a topology spread constraint that is not an object",
+    args: [...S3, "--set-json", "topologySpreadConstraints=[true]"],
+    error: "topologySpreadConstraints",
+  },
+  {
     name: "an ingress with no hosts",
     args: [...S3, "--set", "ingress.enabled=true"],
     error: "ingress.hosts",
@@ -239,6 +388,7 @@ interface Container {
   image: string;
   args?: string[];
   env?: EnvVar[];
+  resources?: { requests?: Record<string, string> };
   volumeMounts?: { name: string; mountPath: string; subPath?: string }[];
 }
 interface Volume {
@@ -248,15 +398,29 @@ interface Volume {
 interface PodSpec {
   enableServiceLinks?: boolean;
   automountServiceAccountToken?: boolean;
+  terminationGracePeriodSeconds?: number;
+  nodeSelector?: Record<string, string>;
+  tolerations?: unknown[];
+  affinity?: unknown;
+  topologySpreadConstraints?: unknown[];
   containers: Container[];
   initContainers?: Container[];
   volumes?: Volume[];
+}
+/** The fields of a Deployment, HorizontalPodAutoscaler and PodDisruptionBudget spec the checks read. */
+interface Scaling {
+  replicas?: number;
+  scaleTargetRef?: { kind?: string; name?: string };
+  minReplicas?: number;
+  maxReplicas?: number;
+  minAvailable?: number | string;
+  selector?: { matchLabels?: Record<string, string> };
 }
 interface Manifest {
   kind?: string;
   metadata?: { name?: string };
   data?: Record<string, string>;
-  spec?: PodSpec & { template?: { spec?: PodSpec } };
+  spec?: PodSpec & Scaling & { template?: { spec?: PodSpec } };
 }
 
 async function run(cmd: string[], stdin?: string) {
@@ -417,6 +581,7 @@ async function checkValues(file: string, scratch: string): Promise<string> {
   }
 
   checkRoles(file, docs);
+  if (file === "scale-values.yaml") checkScale(docs);
   const deployment = docs.find((d) => d.kind === "Deployment");
   const spec = deployment && podSpec(deployment);
   const container = spec?.containers.find((c) => c.name === "seshi");
@@ -464,21 +629,195 @@ async function checkValues(file: string, scratch: string): Promise<string> {
   return rendered;
 }
 
-/** Exactly one pod runs the worker, and the pods the Service selects serve the API. */
+/** Exactly one pod runs the worker, the pods the Service selects serve the API, and an
+ * autoscaled API Deployment omits spec.replicas so HPA never conflicts with Helm upgrades. */
 function checkRoles(file: string, docs: Manifest[]): void {
+  const hasHpa = docs.some((d) => d.kind === "HorizontalPodAutoscaler");
   let workers = 0;
   for (const doc of docs.filter((d) => d.kind === "Deployment")) {
     const args = podSpec(doc)?.containers.find((c) => c.name === "seshi")?.args ?? [];
     const roles = (args[args.indexOf("--roles") + 1] ?? "").split(",");
-    const replicas = (doc.spec as { replicas?: number } | undefined)?.replicas ?? 1;
+    const rawReplicas = (doc.spec as { replicas?: number } | undefined)?.replicas;
+    const replicas = rawReplicas ?? 1;
     const component = (doc.spec?.template as { metadata?: { labels?: Record<string, string> } })
       ?.metadata?.labels?.["app.kubernetes.io/component"];
     if (roles.includes("worker")) workers += replicas;
     if (component === "server" && !roles.includes("api")) {
       throw new Error(`${file}: ${doc.metadata?.name} is behind the Service but runs no API`);
     }
+    if (component === "server" && hasHpa && rawReplicas !== undefined) {
+      throw new Error(`${file}: ${doc.metadata?.name} sets spec.replicas while HPA is enabled`);
+    }
   }
   if (workers !== 1) throw new Error(`${file}: ${workers} pods run the worker, not 1`);
+}
+
+/** The rendered object of that kind and name, or an error. */
+function find(docs: Manifest[], kind: string, name: string): Manifest {
+  const doc = docs.find((d) => d.kind === kind && d.metadata?.name === name);
+  if (doc === undefined) throw new Error(`no ${kind} ${name}`);
+  return doc;
+}
+
+function seshiContainer(doc: Manifest): Container {
+  const container = podSpec(doc)?.containers.find((c) => c.name === "seshi");
+  if (container === undefined)
+    throw new Error(`${doc.kind} ${doc.metadata?.name}: no seshi container`);
+  return container;
+}
+
+/** ci/scale-values.yaml: the HPA, the PDB, the worker's own requests, and the topology spread
+ * on the API pods alone. */
+function checkScale(docs: Manifest[]): void {
+  const fail = (what: string) => {
+    throw new Error(`scale-values.yaml: ${what}`);
+  };
+  const hpa = find(docs, "HorizontalPodAutoscaler", RELEASE).spec;
+  if (hpa?.scaleTargetRef?.kind !== "Deployment" || hpa.scaleTargetRef.name !== RELEASE) {
+    fail(`the HPA targets ${JSON.stringify(hpa?.scaleTargetRef)}, not Deployment/${RELEASE}`);
+  }
+  if (hpa?.minReplicas !== 2 || hpa.maxReplicas !== 6) {
+    fail(`the HPA scales ${hpa?.minReplicas}-${hpa?.maxReplicas}, not 2-6`);
+  }
+  const pdb = find(docs, "PodDisruptionBudget", RELEASE).spec;
+  if (pdb?.minAvailable !== 1) fail(`the PDB keeps ${pdb?.minAvailable} available, not 1`);
+  if (pdb?.selector?.matchLabels?.["app.kubernetes.io/component"] !== "server") {
+    fail("the PDB does not select the API pods");
+  }
+  const server = find(docs, "Deployment", RELEASE);
+  const worker = find(docs, "Deployment", `${RELEASE}-worker`);
+  if (server.spec?.replicas !== undefined) fail("the API Deployment sets spec.replicas");
+  if (!podSpec(server)?.topologySpreadConstraints?.length) {
+    fail("the API pods carry no topologySpreadConstraints");
+  }
+  if (podSpec(worker)?.topologySpreadConstraints !== undefined) {
+    fail("the worker pod carries topologySpreadConstraints");
+  }
+  const memory = seshiContainer(worker).resources?.requests?.memory;
+  if (memory !== "2Gi") fail(`the worker requests ${memory} memory, not worker.resources' 2Gi`);
+  for (const doc of [server, worker]) {
+    const grace = podSpec(doc)?.terminationGracePeriodSeconds;
+    if (grace !== 120)
+      fail(`${doc.metadata?.name} has terminationGracePeriodSeconds ${grace}, not 120`);
+  }
+}
+
+/** Keys new in chart 0.3.0. `helm upgrade --reuse-values` from 0.2.0 keeps 0.2.0's defaults, so
+ * they are missing; `--set <key>=null` drops them the same way. */
+const NEW_KEYS = [
+  "terminationGracePeriodSeconds",
+  "api.minReadySeconds",
+  "api.autoscaling",
+  "worker",
+  "emptyDir",
+  "podDisruptionBudget",
+  "topologySpreadConstraints",
+];
+
+/** Renders that must succeed, and what they must render: a release upgraded from 0.2.0 with
+ * --reuse-values, and worker.* values that clear the top-level ones. */
+async function checkRenders(): Promise<string[]> {
+  const split = [...S3, "--set", "api.replicas=2"];
+  const reused = must(
+    [
+      "helm",
+      "template",
+      RELEASE,
+      CHART,
+      ...split,
+      ...NEW_KEYS.flatMap((k) => ["--set", `${k}=null`]),
+    ],
+    "a 0.2.0 release with --reuse-values",
+  ).then((out) => {
+    const deployments = manifests(out).filter((d) => d.kind === "Deployment");
+    if (deployments.length !== 2)
+      throw new Error(`--reuse-values: ${deployments.length} Deployments, not 2`);
+    for (const doc of deployments) {
+      const grace = podSpec(doc)?.terminationGracePeriodSeconds;
+      if (grace !== 30) {
+        throw new Error(
+          `--reuse-values: ${doc.metadata?.name} has terminationGracePeriodSeconds ${grace}, not 30`,
+        );
+      }
+    }
+    return out;
+  });
+  const overridden = must(
+    [
+      "helm",
+      "template",
+      RELEASE,
+      CHART,
+      ...split,
+      "--set-json",
+      'nodeSelector={"disk":"ssd"}',
+      "--set-json",
+      'tolerations=[{"key":"pool","operator":"Exists","effect":"NoSchedule"}]',
+      "--set-json",
+      'affinity={"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":1,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"server"}}}}]}}',
+      "--set-json",
+      "worker.affinity={}",
+      "--set-json",
+      "worker.tolerations=[]",
+      "--set-json",
+      "worker.resources={}",
+    ],
+    "worker.* overrides",
+  ).then((out) => {
+    const docs = manifests(out);
+    const server = podSpec(find(docs, "Deployment", RELEASE));
+    const worker = find(docs, "Deployment", `${RELEASE}-worker`);
+    const spec = podSpec(worker);
+    if (!server?.affinity || !server.tolerations || !server.nodeSelector) {
+      throw new Error("worker.* overrides: the API pods lost the top-level scheduling");
+    }
+    if (spec?.affinity !== undefined)
+      throw new Error("worker.affinity {} left the worker an affinity");
+    if (spec?.tolerations !== undefined)
+      throw new Error("worker.tolerations [] left the worker tolerations");
+    if (seshiContainer(worker).resources !== undefined) {
+      throw new Error("worker.resources {} left the worker resources");
+    }
+    if (spec?.nodeSelector?.disk !== "ssd") {
+      throw new Error("worker.nodeSelector null did not take the top-level nodeSelector");
+    }
+    return out;
+  });
+  return Promise.all([reused, overridden]);
+}
+
+/** NOTES.txt for each search setting: whether it warns that the index is on an emptyDir. */
+const NOTES: { name: string; args: string[]; warns: boolean }[] = [
+  { name: "config.search null", args: ["--set", "config.search=null"], warns: true },
+  { name: "search turned off", args: ["--set", "config.search.enabled=false"], warns: false },
+  { name: "the LanceDB index", args: ["--set", "config.search.backend=lance"], warns: false },
+];
+
+/** NOTES.txt as `helm install` prints it. Helm 3 runs no `install --dry-run` without a cluster,
+ * so a copy of the chart renders NOTES.txt into a ConfigMap that `helm template` shows. */
+async function checkNotes(scratch: string): Promise<void> {
+  const chart = join(scratch, "notes-chart");
+  cpSync(CHART, chart, { recursive: true });
+  writeFileSync(
+    join(chart, "templates/notes-check.yaml"),
+    "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes\ndata:\n" +
+      '  notes: {{ include (print .Template.BasePath "/NOTES.txt") . | quote }}\n',
+  );
+  await mapLimit(NOTES, CONCURRENCY, async (notes) => {
+    const what = `NOTES.txt with ${notes.name}`;
+    const out = await must(
+      ["helm", "template", RELEASE, chart, "--show-only", "templates/notes-check.yaml"].concat(
+        S3,
+        notes.args,
+      ),
+      what,
+    );
+    const text = manifests(out)[0]?.data?.notes;
+    if (text === undefined) throw new Error(`${what}: nothing rendered:\n${out}`);
+    if (text.includes("on an emptyDir") !== notes.warns) {
+      throw new Error(`${what}: ${notes.warns ? "no" : "a"} warning about the emptyDir index`);
+    }
+  });
 }
 
 const KUBE_API = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -795,10 +1134,12 @@ if (import.meta.main) {
     const files = readdirSync(CI_VALUES)
       .filter((f) => f.endsWith("-values.yaml"))
       .sort();
-    const [valuesRendered, awkwardRendered] = await Promise.all([
+    const [valuesRendered, awkwardRendered, otherRendered] = await Promise.all([
       mapLimit(files, CONCURRENCY, (file) => checkValues(file, scratch)),
       checkAwkwardInputs(),
+      checkRenders(),
       checkRefused(),
+      checkNotes(scratch),
       checkFingerprints(scratch),
     ]);
     for (const file of files) {
@@ -807,7 +1148,9 @@ if (import.meta.main) {
     console.log(`ok refused: ${REFUSED.length} value sets`);
     console.log(`ok store fingerprints: ${FINGERPRINTS.length} pairs`);
     console.log(`ok release names ${AWKWARD_RELEASES.join(", ")}; $ in store.url`);
-    const rendered = [...valuesRendered, ...awkwardRendered];
+    console.log("ok a 0.2.0 release with --reuse-values; worker.* overrides");
+    console.log(`ok NOTES.txt: ${NOTES.length} search settings`);
+    const rendered = [...valuesRendered, ...awkwardRendered, ...otherRendered];
     console.log(
       (await kubeconform(rendered)) ? "ok kubeconform" : "skipped kubeconform: not on PATH",
     );

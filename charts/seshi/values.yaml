@@ -89,16 +89,43 @@ bootstrap:
   resources: {}
 
 # API pods (README.md, "Several API pods"). 1: one pod runs both roles, the API and the worker.
-# More: that many API pods behind the Service and one worker pod beside them, with /data on an
-# emptyDir. With the SQLite search index (seshi's default) each API pod builds its own there;
-# config.search.backend: lance gives them one index in the bucket, which the worker writes. Not
-# with a folder store or persistence.enabled. Pair it with config.server.runtime_config: store,
-# so a change through the admin API reaches every pod.
+# More (or api.autoscaling.enabled): API pods behind the Service and one worker pod beside them,
+# with /data on an emptyDir. With the SQLite search index (seshi's default) each API pod builds
+# its own there; config.search.backend: lance gives them one index in the bucket, which the
+# worker writes. Not with a folder store or persistence.enabled. Pair it with
+# config.server.runtime_config: store, so a change through the admin API reaches every pod.
 api:
   replicas: 1
-  # Only with replicas above 1: how long a stopping API pod keeps serving before seshi gets SIGTERM,
-  # while the Service stops sending it requests. 0 turns it off. Must stay under 25 seconds.
+  # Only when roles are split (api.replicas > 1 or api.autoscaling.enabled): how long a stopping
+  # API pod keeps serving before seshi gets SIGTERM, while the Service stops sending it requests.
+  # 0 turns it off. Must leave at least 5 seconds before terminationGracePeriodSeconds.
   drainSeconds: 5
+  # Minimum seconds a newly ready API pod must stay ready before a rollout moves to the next pod.
+  # Below 600, the Deployment's progress deadline.
+  minReadySeconds: 0
+  # HorizontalPodAutoscaler (autoscaling/v2) for the API pods. Enabling it splits the API and
+  # worker roles (even with minReplicas: 1) and omits spec.replicas on the API Deployment so
+  # `helm upgrade` never conflicts with the HPA controller. It needs the cluster's metrics API
+  # (metrics-server) and resources.requests for each target: cpu for the CPU target, memory for
+  # the memory one. Turning it on for a running release drops spec.replicas, so the Deployment
+  # falls to 1 pod until the HPA scales it back (README.md, "Autoscaling").
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPUUtilizationPercentage: 80
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
+# Overrides for the separate worker Deployment (when api.replicas > 1 or api.autoscaling.enabled).
+# null takes the top-level value; {} or [] clears it for the worker. With
+# config.search.backend: lance, the worker writes and compacts the shared index and typically
+# needs more memory than API pods (e.g. 2Gi).
+worker:
+  resources: null
+  nodeSelector: null
+  tolerations: null
+  affinity: null
 
 # /data: the SQLite search index, and a file:// store.
 persistence:
@@ -109,6 +136,12 @@ persistence:
   accessModes: [ReadWriteOnce]
   storageClass: ""
   size: 10Gi
+
+# Optional sizeLimit for emptyDir volumes (/data when persistence.enabled is false, and /tmp where
+# LanceDB unpacks its ~268Mi native addon and seshi caches runtime config).
+emptyDir:
+  dataSizeLimit: ""
+  tmpSizeLimit: ""
 
 # More environment for the seshi container (and the bootstrap Job's seshi steps). A SESHI_* name must be a real setting: seshi
 # refuses to start on one it does not know.
@@ -166,17 +199,33 @@ securityContext:
   capabilities:
     drop: [ALL]
 
-# A starting point, not a measurement: peak memory follows limits.max_upload_bytes.
+# A starting point, not a measurement: peak memory follows limits.max_upload_bytes (a single 30MiB
+# upload can peak near 500MiB) and search.backend: lance (API pods ~1Gi, worker 1.5–2Gi + ~268Mi
+# in /tmp). Size worker.resources separately when running split roles with LanceDB.
 resources:
   requests:
     cpu: 100m
     memory: 256Mi
+
+# Seconds a stopping pod gets before Kubernetes kills it (null: 30). At least api.drainSeconds + 5,
+# since seshi 0.29.0 stops within 5 seconds of SIGTERM. For long uploads raise api.drainSeconds,
+# and this with it: raised alone, it gives a request no more time.
+terminationGracePeriodSeconds: 30
 
 # Overrides for the probes' timings, merged over the chart's.
 probes:
   startup: {}
   liveness: {}
   readiness: {}
+
+# PodDisruptionBudget (policy/v1) for the API pods. Set minAvailable or maxUnavailable, not both:
+# to use maxUnavailable, also set minAvailable: null. minAvailable: 1 blocks every node drain
+# while only one API pod runs, as with api.autoscaling.minReplicas: 1; keep minReplicas at 2 or
+# more with it.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+  maxUnavailable: null
 
 podAnnotations: {}
 # Also on the bootstrap Job's pod, so a label workload identity needs (AKS:
@@ -185,4 +234,6 @@ podLabels: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+# Applied to the API server Deployment only (not the single-replica worker).
+topologySpreadConstraints: []
 priorityClassName: ""

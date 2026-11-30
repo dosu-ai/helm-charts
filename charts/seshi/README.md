@@ -69,7 +69,11 @@ passes through and seshi checks when it starts. The ones most installs set:
 | `bootstrap.*` | The first admin token ([below](#first-tokens)) |
 | `persistence.enabled` | `/data` on a PersistentVolumeClaim instead of an emptyDir ([below](#storage)) |
 | `api.replicas` | Several API pods and one worker pod, in place of one pod with both roles ([below](#several-api-pods)) |
-| `api.drainSeconds` | With `api.replicas` above 1, how long a stopping API pod keeps serving before SIGTERM (5; 0 turns it off) |
+| `api.drainSeconds`, `api.minReadySeconds`, `terminationGracePeriodSeconds` | Graceful shutdown drain and rollout pacing for multi-pod API servers |
+| `api.autoscaling.*` | A HorizontalPodAutoscaler for the API pods, which splits the roles ([below](#autoscaling)) |
+| `worker.*` | `resources`, `nodeSelector`, `tolerations` and `affinity` for the worker pod; null takes the top-level value |
+| `podDisruptionBudget.*`, `topologySpreadConstraints` | Disruption budget and node/zone spread for multi-replica API pods |
+| `emptyDir.*` | Optional `sizeLimit` for `/data` (`dataSizeLimit`) and `/tmp` (`tmpSizeLimit`) |
 | `ingress.*`, `networkPolicy.*`, `resources`, `probes` | The usual Kubernetes settings |
 
 The chart writes `seshi.toml` into a ConfigMap mounted at `/etc/seshi`, and sets
@@ -282,23 +286,55 @@ strategy: the old pod stops before the new one starts, and uploaders retry throu
 pod deleted by hand can overlap its replacement for the few seconds it takes to stop; seshi's
 checkpoints and deduplication tolerate a second worker for that long.
 
-`api.replicas` above 1 splits the roles ([server.md](https://github.com/dosu-ai/seshi/blob/main/docs/server.md#roles-and-background-work)):
+`api.replicas` above 1 (or `api.autoscaling.enabled: true`) splits the roles ([server.md](https://github.com/dosu-ai/seshi/blob/main/docs/server.md#roles-and-background-work)):
 
-- **API pods.** `deploy/<fullname>` runs that many pods with `--roles api` behind the Service,
-  and upgrades them one at a time (`RollingUpdate`, `maxUnavailable: 0`). They share nothing
-  but the bucket. A stopping API pod keeps serving for `api.drainSeconds` (5) before seshi gets
-  SIGTERM, because seshi closes its listener at once and the Service can still route to the pod
-  for a moment.
+- **API pods.** `deploy/<fullname>` runs `--roles api` behind the Service and upgrades one pod at
+  a time (`RollingUpdate`, `maxUnavailable: 0`). They share nothing but the bucket. A stopping
+  API pod keeps serving for `api.drainSeconds` (5) before seshi gets SIGTERM, and seshi 0.29.0
+  stops within 5 seconds of SIGTERM. A request has those two windows to finish, so for long
+  uploads raise `api.drainSeconds`, and `terminationGracePeriodSeconds` (30) with it: the chart
+  wants the grace period at least 5 seconds longer than the drain. Raising the grace period
+  alone buys nothing.
 - **One worker pod.** `deploy/<fullname>-worker` runs `--roles worker` (the pollers, the span
   assembler, retention, the sweep and the heartbeat) with `Recreate`, because seshi wants
-  exactly one worker. It serves only `/healthz`, and the Service does not select it.
+  exactly one worker. It serves only `/healthz`, and the Service does not select it. Give it its
+  own sizing with `worker.resources` (and optional `worker.nodeSelector`, `worker.tolerations`,
+  `worker.affinity`).
+
+Use `helm upgrade --atomic` when switching between 1 pod and split roles (`1 ↔ >1`) so a failed
+upgrade does not leave `deploy/<fullname>-worker` running beside a combined `api,worker` pod.
+`worker.resources`, `worker.nodeSelector`, `worker.tolerations` and `worker.affinity` take the
+top-level value while null; `{}` or `[]` clears it for the worker alone. For high availability
+across nodes or zones, enable `podDisruptionBudget` and set `topologySpreadConstraints`
+(applied to the API Deployment only):
 
 ```yaml
 api:
-  replicas: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
 config:
   server:
     runtime_config: store
+  search:
+    backend: lance
+resources:
+  requests: { cpu: 250m, memory: 1Gi }
+worker:
+  resources:
+    requests: { cpu: 500m, memory: 2Gi }
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/component: server
 ```
 
 With seshi's default SQLite index, each API pod keeps its own on an emptyDir and builds it
@@ -308,6 +344,50 @@ answer normally; `/healthz` does not wait for the index, so the new pod takes tr
 A session one pod stores is searchable on the others within `search.interval`. Because one
 claim cannot serve every pod, the chart refuses `persistence.enabled` with more than one API
 pod, and a folder store, which lives on a claim.
+
+### Autoscaling
+
+`api.autoscaling.enabled: true` adds an `autoscaling/v2` HorizontalPodAutoscaler for
+`deploy/<fullname>` and leaves `spec.replicas` out of that Deployment, so `helm upgrade` never
+resets the count the HPA chose. The roles stay split even at `minReplicas: 1`.
+
+The HPA reads the cluster's resource metrics API, which `metrics-server` serves; without it the
+HPA never scales. A utilization target is a share of the pod's requests, so the chart refuses
+`targetCPUUtilizationPercentage` without `resources.requests.cpu`, and
+`targetMemoryUtilizationPercentage` without `resources.requests.memory`. Every container in
+`extraContainers` needs the same requests, or the HPA cannot compute the metric. A target may
+pass 100: at 150, pods use half again their request before the HPA adds one.
+
+Turning autoscaling on for a running release removes `spec.replicas` from the Deployment.
+Kubernetes then sets it to 1, and the API pods scale down to one until the HPA's next sync (15
+seconds by default) raises them to `minReplicas`. A release Helm applies server-side (Helm 4's
+default for a new install) keeps its pods if another field manager takes over the field first,
+as in Kubernetes'
+[migration to autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#migrating-deployments-and-statefulsets-to-horizontal-autoscaling):
+
+```sh
+kubectl -n <namespace> apply --server-side --field-manager=handover-to-hpa -f - <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: <fullname> }
+spec: { replicas: <the current api.replicas> }
+EOF
+helm upgrade <release> ... --set api.autoscaling.enabled=true
+```
+
+Helm 3, and Helm 4 on a release it applies client-side, always delete the field, so make that
+upgrade when one API pod can carry the traffic for a few seconds.
+
+`podDisruptionBudget.minAvailable: 1` blocks every voluntary eviction, a node drain among them,
+while only one API pod runs. With autoscaling, keep `minReplicas` at 2 or more. To budget with
+`maxUnavailable` instead, clear the default `minAvailable`:
+
+```yaml
+podDisruptionBudget:
+  enabled: true
+  minAvailable: null
+  maxUnavailable: 1
+```
 
 ### A shared search index
 
@@ -332,6 +412,11 @@ config:
   Later rebuilds happen beside the live index.
 - **Deleted text** leaves search results at the worker's next commit, and the index's files at
   its next scrub (`search.lance.scrub`, a day).
+- **Memory, `/tmp` and compaction.** Every pod running LanceDB unpacks ~268Mi into `/tmp` on
+  first use; budget at least `1Gi` memory for API pods and `2Gi` for the worker
+  (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`) if nodes
+  enforce ephemeral-storage quotas. On write-heavy workloads with a short `search.interval`, lower
+  `search.lance.optimize` (default `1h`) so uncompacted fragments do not pile up in the bucket.
 - **A `gs://` store on another endpoint** (`store.endpoint`, or `STORAGE_EMULATOR_HOST` in
   `extraEnv`) needs `config.search.lance.uri`, another bucket or a folder: LanceDB reaches only
   Google's own Cloud Storage. The chart refuses it without one.

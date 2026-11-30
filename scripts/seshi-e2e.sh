@@ -17,7 +17,8 @@
 #
 # Needs kubectl, helm, bun, curl, and for s3 aws (the AWS CLI). It works only in the kind
 # cluster it names (CONTEXT, kind-seshi-chart by default), never in whatever context happens to
-# be current:
+# be current, and installs into a namespace with no seshi release yet (NS, seshi-<store> by
+# default); it stops if one is already there:
 #   kind create cluster --name seshi-chart && STORE=az scripts/seshi-e2e.sh
 set -euo pipefail
 
@@ -54,7 +55,8 @@ WORK="$(mktemp -d)"
 PIDS=()
 
 cleanup() {
-  for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+  # ${PIDS[@]+...}: with set -u, Bash 3.2 calls an empty array unbound.
+  for pid in ${PIDS[@]+"${PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -66,20 +68,36 @@ fail() {
   exit 1
 }
 
-forward() { # forward <service or pod/name> <local port> <remote port>
-  if (exec 3<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null; then
-    fail "port $2 is already in use (a port-forward left from an earlier run?)"
-  fi
-  # exec, so $! is kubectl itself: killing a subshell would leave the forward running.
+# forward <service or pod/name> <remote port>: forwards an ephemeral local port, so concurrent
+# local clusters or services never collide. Leaves the port in forward_port and the kubectl
+# process's PID in forward_pid.
+forward() {
+  local target log port
   case "$1" in */*) target="$1" ;; *) target="svc/$1" ;; esac
-  (exec kubectl --context "$CONTEXT" -n "$NS" port-forward "$target" "$2:$3" >/dev/null 2>&1) &
-  PIDS+=("$!")
+  # Made before kubectl starts, so sed never reads a file that is not there yet.
+  log="$(mktemp "$WORK/pf.XXXXXX")"
+  # exec, so $! is kubectl itself: killing a subshell would leave the forward running.
+  (exec kubectl --context "$CONTEXT" -n "$NS" port-forward "$target" "0:$2" >"$log" 2>&1) &
+  forward_pid="$!"
+  PIDS+=("$forward_pid")
   for _ in $(seq 1 30); do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$2") 2>/dev/null; then return 0; fi
+    kill -0 "$forward_pid" 2>/dev/null || break
+    port="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) ->.*/\1/p' "$log" | head -n 1)"
+    if [ -n "$port" ] && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+      forward_port="$port"
+      return 0
+    fi
     sleep 1
   done
-  fail "port-forward to $1 never answered"
+  cat "$log" >&2 || true
+  fail "port-forward to $1 stopped or never answered"
 }
+
+if h status "$RELEASE" -n "$NS" >/dev/null 2>&1; then
+  echo "seshi-e2e: $NS already has a release $RELEASE; start from a new namespace:" >&2
+  echo "  kubectl --context $CONTEXT delete namespace $NS" >&2
+  exit 2
+fi
 
 echo "--- a bucket ($STORE)"
 k create namespace "$NS" --dry-run=client -o yaml | k apply -f - >/dev/null
@@ -87,30 +105,39 @@ case "$STORE" in
   s3)
     k -n "$NS" apply -f "$ROOT/test/seshi/rustfs.yaml" >/dev/null
     k -n "$NS" rollout status deploy/rustfs --timeout=180s
-    forward rustfs 19000 9000
+    forward rustfs 9000
+    store_port="$forward_port"
     AWS_ACCESS_KEY_ID=rustfsadmin AWS_SECRET_ACCESS_KEY=rustfsadmin AWS_DEFAULT_REGION=us-east-1 \
-      aws --endpoint-url http://127.0.0.1:19000 s3 mb s3://seshi-e2e
+      aws --endpoint-url "http://127.0.0.1:$store_port" s3 ls s3://seshi-e2e >/dev/null 2>&1 ||
+      AWS_ACCESS_KEY_ID=rustfsadmin AWS_SECRET_ACCESS_KEY=rustfsadmin AWS_DEFAULT_REGION=us-east-1 \
+        aws --endpoint-url "http://127.0.0.1:$store_port" s3 mb s3://seshi-e2e
     k -n "$NS" create secret generic seshi-store \
-      --from-literal=access-key-id=rustfsadmin --from-literal=secret-access-key=rustfsadmin
+      --from-literal=access-key-id=rustfsadmin --from-literal=secret-access-key=rustfsadmin \
+      --dry-run=client -o yaml | k -n "$NS" apply -f - >/dev/null
     ;;
   az)
     # Azurite's well-known development account key, published by Microsoft: not a secret.
     key=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
     k -n "$NS" apply -f "$ROOT/test/seshi/azurite.yaml" >/dev/null
     k -n "$NS" rollout status deploy/azurite --timeout=180s
-    forward azurite 19010 10000
-    bun "$ROOT/scripts/azurite-container.ts" http://127.0.0.1:19010/devstoreaccount1 \
+    forward azurite 10000
+    store_port="$forward_port"
+    bun "$ROOT/scripts/azurite-container.ts" "http://127.0.0.1:$store_port/devstoreaccount1" \
       devstoreaccount1 "$key" seshi-e2e
-    k -n "$NS" create secret generic seshi-store --from-literal=account-key="$key"
+    k -n "$NS" create secret generic seshi-store --from-literal=account-key="$key" \
+      --dry-run=client -o yaml | k -n "$NS" apply -f - >/dev/null
     ;;
   gs)
     k -n "$NS" apply -f "$ROOT/test/seshi/fake-gcs.yaml" >/dev/null
     k -n "$NS" rollout status deploy/fake-gcs --timeout=180s
-    forward fake-gcs 19020 4443
+    forward fake-gcs 4443
+    store_port="$forward_port"
     curl -sSf -X POST -H 'content-type: application/json' -d '{"name":"seshi-e2e"}' \
-      http://127.0.0.1:19020/storage/v1/b >/dev/null
+      "http://127.0.0.1:$store_port/storage/v1/b" >/dev/null ||
+      curl -sSf "http://127.0.0.1:$store_port/storage/v1/b/seshi-e2e" >/dev/null
     k -n "$NS" create secret generic seshi-store \
-      --from-literal=service-account-key.json='{"type":"service_account","project_id":"seshi-e2e"}'
+      --from-literal=service-account-key.json='{"type":"service_account","project_id":"seshi-e2e"}' \
+      --dry-run=client -o yaml | k -n "$NS" apply -f - >/dev/null
     ;;
 esac
 
@@ -170,8 +197,10 @@ if [ "$SEARCH" = lance ]; then
 fi
 
 echo "--- upload, read back, search"
-forward "$RELEASE" 17200 7200
-bun "$ROOT/scripts/seshi-smoke.ts" http://127.0.0.1:17200 "$WORK/init.json" upload ||
+forward "$RELEASE" 7200
+api_port="$forward_port"
+api_forward_pid="$forward_pid"
+bun "$ROOT/scripts/seshi-smoke.ts" "http://127.0.0.1:$api_port" "$WORK/init.json" upload ||
   fail "smoke test failed"
 
 admin_token="$(k -n "$NS" get secret "$secret" -o jsonpath='{.data.admin-token}' | base64 -d)"
@@ -192,31 +221,32 @@ effective_exclude() {
 want='["acme/secret","acme/runtime"]'
 if [ "$STORE" = az ]; then
   echo "--- runtime config in the bucket: an admin API change reaches every API pod"
-  admin 17200 PATCH /v1/admin/config '{"set":{"capture.exclude":["acme/runtime"]}}' >/dev/null ||
+  admin "$api_port" PATCH /v1/admin/config '{"set":{"capture.exclude":["acme/runtime"]}}' >/dev/null ||
     fail "PATCH /v1/admin/config was refused"
-  admin 17200 GET '/v1/admin/config?wait=30s' | grep -q '"converged": *true' ||
+  admin "$api_port" GET '/v1/admin/config?wait=30s' | grep -q '"converged": *true' ||
     fail "the instances did not all apply the change within 30 seconds"
-  port=17300
+  checked=0
   for pod in $(k -n "$NS" get pods -l app.kubernetes.io/component=server -o name); do
-    forward "$pod" "$port" 7200
-    got="$(effective_exclude "$port")"
+    forward "$pod" 7200
+    got="$(effective_exclude "$forward_port")"
     [ "$got" = "$want" ] || fail "$pod runs capture.exclude $got, not $want"
-    port=$((port + 1))
+    checked=$((checked + 1))
   done
-  [ "$port" = 17302 ] || fail "expected two API pods, found $((port - 17300))"
+  [ "$checked" -eq 2 ] || fail "expected two API pods, found $checked"
 fi
 
 echo "--- a new pod"
-kill "${PIDS[-1]}" 2>/dev/null || true
+kill "$api_forward_pid" 2>/dev/null || true
 k -n "$NS" rollout restart "deploy/$RELEASE" >/dev/null
 k -n "$NS" rollout status "deploy/$RELEASE" --timeout=180s
-forward "$RELEASE" 17201 7200
-bun "$ROOT/scripts/seshi-smoke.ts" http://127.0.0.1:17201 "$WORK/init.json" search ||
+forward "$RELEASE" 7200
+api_port_after="$forward_port"
+bun "$ROOT/scripts/seshi-smoke.ts" "http://127.0.0.1:$api_port_after" "$WORK/init.json" search ||
   fail "search after a restart failed"
 if [ "$STORE" = az ]; then
   echo "--- runtime config in the bucket: the change outlived the pods"
   # The list in effect on a new pod: the values' entry, then the bucket's.
-  got="$(effective_exclude 17201)"
+  got="$(effective_exclude "$api_port_after")"
   [ "$got" = "$want" ] || fail "a new pod runs capture.exclude $got, not $want"
 fi
 
