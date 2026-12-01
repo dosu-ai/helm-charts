@@ -110,10 +110,11 @@ spec:
           {{- end }}
           # /healthz is the one route that needs no token, and the one a worker-only pod serves.
           # seshi answers it from the loop that also normalizes uploads and indexes, so a busy
-          # pod can take seconds: each probe waits 5, and liveness restarts the container only
-          # after a minute without an answer.
+          # pod can take seconds: liveness and readiness wait 5, and liveness restarts the
+          # container only after a minute without an answer. A starting pod is not busy yet, so
+          # startup keeps the default second, and its two minutes.
           startupProbe:
-            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 2 "timeoutSeconds" 5 "failureThreshold" 60) (deepCopy $values.probes.startup)) | nindent 12 }}
+            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 2 "failureThreshold" 60) (deepCopy $values.probes.startup)) | nindent 12 }}
           livenessProbe:
             {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 10 "timeoutSeconds" 5 "failureThreshold" 6) (deepCopy $values.probes.liveness)) | nindent 12 }}
           readinessProbe:

@@ -179,9 +179,9 @@ serviceAccount:
 
 networkPolicy:
   # Admit traffic to the API port only from these peers (NetworkPolicyPeer list), and from the
-  # release's own `helm test` pod. Empty: from pods in the release's namespace. A separate worker
-  # pod (api.replicas above 1) admits nothing. Egress is left alone: seshi reaches its bucket
-  # and sources.
+  # release's own `helm test` pod. Empty: from pods in the release's namespace. For a separate
+  # worker pod (api.replicas above 1, or api.autoscaling.enabled) the chart adds a policy that
+  # allows no ingress. Egress is left alone: seshi reaches its bucket and sources.
   enabled: false
   ingressFrom: []
 
@@ -215,8 +215,8 @@ resources:
 # and this with it: raised alone, it gives a request no more time.
 terminationGracePeriodSeconds: 30
 
-# Overrides for the probes' timings, merged over the chart's: each probe waits 5 seconds for
-# /healthz, and liveness restarts the container after 6 misses, 10 seconds apart.
+# Overrides for the probes' timings, merged over the chart's: liveness and readiness wait 5
+# seconds for /healthz, and liveness restarts the container after 6 misses, 10 seconds apart.
 probes:
   startup: {}
   liveness: {}

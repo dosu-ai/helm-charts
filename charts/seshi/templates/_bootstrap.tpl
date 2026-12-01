@@ -1,7 +1,8 @@
-{{/* The bootstrap Job's scripts (templates/bootstrap.yaml). Four steps hand state to each other
+{{/* The bootstrap Job's scripts (templates/bootstrap.yaml). Five steps hand state to each other
 in /work, a memory-backed emptyDir that lives as long as the pod:
 
   store      (seshi) which store this is, as seshi resolves it: /work/store-id
+  reach      (seshi) can seshi read the bucket? Nothing is recorded before it can
   check      (curl)  is there anything to do, and is it safe?
   admin-init (seshi) make the tokens
   save       (curl)  keep them in the Secret
@@ -114,6 +115,22 @@ printf 'url=%s\nendpoint=%s\naccount=%s\ndeployment=%s\n' \
 sha256sum /work/store.txt | cut -c1-16 >/work/store-id
 rm -f /work/config.txt
 echo "store $(cat /work/store-id): $url"
+{{- end }}
+
+{{/* Before anything is recorded: can seshi read the bucket? A wrong key, a role not attached yet
+or an endpoint out of reach stops the Job here, where a retry costs nothing: the status ConfigMap
+does not say `minting` yet, so no later run takes this one for a mint that was lost.
+`seshi workers status` opens the bucket as `seshi admin init` will, and writes nothing. Only a
+failure to read stops the step. A bucket with no seshi in it yet, which the command also
+refuses, is what a first install looks like. */}}
+{{- define "seshi.bootstrapReach" -}}
+set -u
+seshi workers status --json --set "store.url=$STORE_URL" >/work/reach.txt 2>&1 && exit 0
+if grep -q 'cannot read ' /work/reach.txt; then
+  cat /work/reach.txt >&2
+  exit 1
+fi
+exit 0
 {{- end }}
 
 {{/* Shell functions the curl steps share. */}}

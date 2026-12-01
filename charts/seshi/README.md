@@ -84,8 +84,8 @@ says otherwise, `search.path` (`/data/search/index.sqlite`). It refuses `config.
 `config.server.roles`, and starts seshi with `--listen :7200`, `--roles` (`api,worker`, or
 per pod with `api.replicas`) and `--set store.url=…`, which win over any `SESHI_*` variable.
 
-The probes ask `/healthz`, wait 5 seconds for an answer, and liveness restarts the container
-after six misses in a row. seshi answers `/healthz` from the loop that also normalizes uploads,
+The probes ask `/healthz`. Liveness and readiness wait 5 seconds for an answer, and liveness
+restarts the container after six misses in a row. seshi answers `/healthz` from the loop that also normalizes uploads,
 so a pod busy with large uploads answers late. `probes.*` changes the timings.
 
 ### Secrets
@@ -114,15 +114,17 @@ in the namespace would give the pod `SESHI_SERVICE_HOST`, and seshi would not st
 With `bootstrap.enabled` (the default), a post-install Job makes the store's first admin token
 and, when `auth.org_key` is on (the default), the org key, and saves them in the Secret
 `<fullname>-initial-admin` (`admin-token`, `admin-owner`, `org-key`). Argo CD keeps its initial
-admin password the same way. The Job has four steps:
+admin password the same way. The Job has five steps:
 
 1. **store** asks seshi which store the config and the pod's environment pick, and takes a
    fingerprint of it. The Secret records it as `seshi.dosu.ai/store`.
-2. **check** reads the Secret. If it already holds this store's tokens, the Job is done. If it
+2. **reach** asks seshi to read the bucket. A wrong key, a role not attached yet or an endpoint
+   out of reach stops the Job here, before anything is recorded.
+3. **check** reads the Secret. If it already holds this store's tokens, the Job is done. If it
    holds another store's, the Job stops before making any: move the Secret aside, or set
    `bootstrap.secretName`. Otherwise it records `minting` in the ConfigMap `<fullname>-bootstrap`.
-3. **admin-init** runs `seshi admin init` against the bucket.
-4. **save** creates the Secret and records `initialized`.
+4. **admin-init** runs `seshi admin init` against the bucket.
+5. **save** creates the Secret and records `initialized`.
 
 The tokens pass between the steps in a memory-backed volume. A failed step restarts in the same
 pod, which keeps them, so a brief API outage does not lose them. A pod that is lost (a node
@@ -482,5 +484,6 @@ ingress:
 
 `networkPolicy.enabled` admits traffic to the API port only from `networkPolicy.ingressFrom`
 (pods in the namespace when empty) and from the release's own `helm test` pod. With a separate
-worker pod, a second policy admits nothing to it: it serves only `/healthz`, to the kubelet. Egress is left
+worker pod, a second policy allows no ingress to it: it serves only `/healthz`, to the kubelet.
+Another policy of yours that selects the worker still adds what it allows. Egress is left
 alone: seshi reaches its bucket and any sources it polls.
