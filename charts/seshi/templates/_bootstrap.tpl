@@ -1,7 +1,8 @@
-{{/* The bootstrap Job's scripts (templates/bootstrap.yaml). Four steps hand state to each other
+{{/* The bootstrap Job's scripts (templates/bootstrap.yaml). Five steps hand state to each other
 in /work, a memory-backed emptyDir that lives as long as the pod:
 
   store      (seshi) which store this is, as seshi resolves it: /work/store-id
+  reach      (seshi) can seshi read the bucket? Nothing is recorded before it can
   check      (curl)  is there anything to do, and is it safe?
   admin-init (seshi) make the tokens
   save       (curl)  keep them in the Secret
@@ -114,6 +115,26 @@ printf 'url=%s\nendpoint=%s\naccount=%s\ndeployment=%s\n' \
 sha256sum /work/store.txt | cut -c1-16 >/work/store-id
 rm -f /work/config.txt
 echo "store $(cat /work/store-id): $url"
+{{- end }}
+
+{{/* Before anything is recorded: can seshi read the bucket? A wrong key, a role not attached yet
+or an endpoint out of reach stops the Job here, where a retry costs nothing: the status ConfigMap
+does not say `minting` yet, so no later run takes this one for a mint that was lost.
+`seshi workers status` opens the bucket as `seshi admin init` will, and makes no token. It is not
+strictly read-only: with `store.org` set and a marker that names no org, it records the org, as
+the release's own server pod does when it starts with the same config. It exits 0 when it has
+read the bucket, and 8 when it has and something about the workers wants
+attention, which is not this step's business. It also refuses a bucket with no seshi in it yet,
+which is what a first install can look like and is no failure to reach it. Should a later seshi
+word that refusal differently, the step fails until the server pod has started and left its
+marker in the bucket, then passes. */}}
+{{- define "seshi.bootstrapReach" -}}
+set -u
+seshi workers status --json --set "store.url=$STORE_URL" >/work/reach.txt 2>&1
+case "$?" in 0 | 8) exit 0 ;; esac
+grep -q 'no seshi deployment at ' /work/reach.txt && exit 0
+cat /work/reach.txt >&2
+exit 1
 {{- end }}
 
 {{/* Shell functions the curl steps share. */}}
@@ -248,6 +269,13 @@ touch /work/attempted
 seshi admin init --json --owner "$BOOTSTRAP_OWNER" --set "store.url=$STORE_URL" >/work/init.json 2>/work/init.err
 code=$?
 [ "$code" -eq 0 ] && exit 0
+# Exit 3: seshi could not start (its config, or a bucket it could not reach or was refused by),
+# so it made no token. The next try is a first try again, not one that follows a mint.
+if [ "$code" -eq 3 ]; then
+  rm -f /work/attempted
+  cat /work/init.err >&2
+  exit "$code"
+fi
 if grep -q 'already set up' /work/init.err; then
   if [ -e /work/was-minting ]; then
     echo "An earlier attempt made the store's first tokens but never saved them, so they are lost." >&2

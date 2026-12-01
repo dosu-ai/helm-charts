@@ -109,12 +109,16 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           # /healthz is the one route that needs no token, and the one a worker-only pod serves.
+          # seshi answers it from the loop that also normalizes uploads and indexes, so a busy
+          # pod can take seconds: liveness and readiness wait 5, and liveness restarts the
+          # container only after a minute without an answer. A starting pod is not busy yet, so
+          # startup keeps the default second, and its two minutes.
           startupProbe:
             {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 2 "failureThreshold" 60) (deepCopy $values.probes.startup)) | nindent 12 }}
           livenessProbe:
-            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 10 "failureThreshold" 3) (deepCopy $values.probes.liveness)) | nindent 12 }}
+            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 10 "timeoutSeconds" 5 "failureThreshold" 6) (deepCopy $values.probes.liveness)) | nindent 12 }}
           readinessProbe:
-            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 5 "failureThreshold" 3) (deepCopy $values.probes.readiness)) | nindent 12 }}
+            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 3) (deepCopy $values.probes.readiness)) | nindent 12 }}
           {{- if and (not $worker) (gt (int $values.api.drainSeconds) 0) }}
           # seshi closes its listener on SIGTERM, while the Service and kube-proxy may still send
           # it requests for a moment. The pod keeps serving for drainSeconds first.

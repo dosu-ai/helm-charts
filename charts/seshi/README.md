@@ -84,6 +84,10 @@ says otherwise, `search.path` (`/data/search/index.sqlite`). It refuses `config.
 `config.server.roles`, and starts seshi with `--listen :7200`, `--roles` (`api,worker`, or
 per pod with `api.replicas`) and `--set store.url=…`, which win over any `SESHI_*` variable.
 
+The probes ask `/healthz`. Liveness and readiness wait 5 seconds for an answer, and liveness
+restarts the container after six misses in a row. seshi answers `/healthz` from the loop that also normalizes uploads,
+so a pod busy with large uploads answers late. `probes.*` changes the timings.
+
 ### Secrets
 
 Keep secrets out of `config`. seshi reads a secret setting from a variable or a file, so give
@@ -110,15 +114,18 @@ in the namespace would give the pod `SESHI_SERVICE_HOST`, and seshi would not st
 With `bootstrap.enabled` (the default), a post-install Job makes the store's first admin token
 and, when `auth.org_key` is on (the default), the org key, and saves them in the Secret
 `<fullname>-initial-admin` (`admin-token`, `admin-owner`, `org-key`). Argo CD keeps its initial
-admin password the same way. The Job has four steps:
+admin password the same way. The Job has five steps:
 
 1. **store** asks seshi which store the config and the pod's environment pick, and takes a
    fingerprint of it. The Secret records it as `seshi.dosu.ai/store`.
-2. **check** reads the Secret. If it already holds this store's tokens, the Job is done. If it
+2. **reach** asks seshi to read the bucket. A wrong or missing key, a role not attached yet or
+   an endpoint out of reach stops the Job here, before anything is recorded. An empty bucket
+   passes.
+3. **check** reads the Secret. If it already holds this store's tokens, the Job is done. If it
    holds another store's, the Job stops before making any: move the Secret aside, or set
    `bootstrap.secretName`. Otherwise it records `minting` in the ConfigMap `<fullname>-bootstrap`.
-3. **admin-init** runs `seshi admin init` against the bucket.
-4. **save** creates the Secret and records `initialized`.
+4. **admin-init** runs `seshi admin init` against the bucket.
+5. **save** creates the Secret and records `initialized`.
 
 The tokens pass between the steps in a memory-backed volume. A failed step restarts in the same
 pod, which keeps them, so a brief API outage does not lose them. A pod that is lost (a node
@@ -129,7 +136,9 @@ failure, or the Job giving up after its retries) loses them with it; the next ru
   key is on, the Job makes one, saves a Secret that holds only `org-key`, and records
   `initialized`.
 - **An earlier attempt made tokens and lost them.** `seshi admin init` says "already set up"
-  after an attempt that never finished: one recorded as `minting`, or one in the same pod. The
+  after an attempt that never finished: one recorded as `minting`, or one in the same pod. An
+  attempt seshi ended with exit 3, because it could not start or reach the bucket, made no
+  token and does not count. The
   Job fails, and its log gives the commands that make new tokens in the server pod
   (`seshi admin init --force`, `--rotate-org-key`), and the one that marks the ConfigMap
   `already-initialized` so a reinstall does not stop at the same place. When only the admin
@@ -428,11 +437,16 @@ config:
   Later rebuilds happen beside the live index.
 - **Deleted text** leaves search results at the worker's next commit, and the index's files at
   its next scrub (`search.lance.scrub`, a day).
-- **Memory, `/tmp` and compaction.** Every pod running LanceDB unpacks ~268Mi into `/tmp` on
-  first use; budget at least `1Gi` memory for API pods and `2Gi` for the worker
-  (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`) if nodes
-  enforce ephemeral-storage quotas. On write-heavy workloads with a short `search.interval`, lower
-  `search.lance.optimize` (default `1h`) so uncompacted fragments do not pile up in the bucket.
+- **Memory and `/tmp`.** Every pod running LanceDB unpacks ~268Mi into `/tmp` on first use.
+  Under heavy upload and search load on kind, API pods reached 2.3Gi and a `1536Mi` limit got
+  them killed, and the worker passed `3Gi`. Start with a `3Gi` limit for API pods and `4Gi` for
+  the worker (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`)
+  if nodes enforce ephemeral-storage quotas.
+- **Search between compactions.** New rows join the full-text index only when the worker
+  compacts, at most every `search.lance.optimize` (`1h`). Until then every search scans them,
+  which took over 2 seconds with a few thousand uncompacted sessions. On a write-heavy
+  deployment lower it, and keep it above the time one compaction takes: about 2 minutes at 1M
+  records ([search.md](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb)).
 - **Upgrading from chart 0.3.0** (seshi 0.29.0) rebuilds the index: seshi 0.36.1 reads a newer
   index format, so `GET /v1/search` answers `503 index_building` until the worker has read every
   feed again. That took about 20 seconds for 2,500 sessions on kind, and takes longer with more.
@@ -470,5 +484,7 @@ ingress:
 ```
 
 `networkPolicy.enabled` admits traffic to the API port only from `networkPolicy.ingressFrom`
-(pods in the namespace when empty) and from the release's own `helm test` pod. Egress is left
+(pods in the namespace when empty) and from the release's own `helm test` pod. With a separate
+worker pod, a second policy allows no ingress to it: it serves only `/healthz`, to the kubelet.
+Another policy of yours that selects the worker still adds what it allows. Egress is left
 alone: seshi reaches its bucket and any sources it polls.

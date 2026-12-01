@@ -119,8 +119,8 @@ api:
 
 # Overrides for the separate worker Deployment (when api.replicas > 1 or api.autoscaling.enabled).
 # null takes the top-level value; {} or [] clears it for the worker. With
-# config.search.backend: lance, the worker writes and compacts the shared index and typically
-# needs more memory than API pods (e.g. 2Gi).
+# config.search.backend: lance, the worker writes and compacts the shared index and needs more
+# memory than API pods (README.md, "A shared search index").
 worker:
   resources: null
   nodeSelector: null
@@ -179,8 +179,9 @@ serviceAccount:
 
 networkPolicy:
   # Admit traffic to the API port only from these peers (NetworkPolicyPeer list), and from the
-  # release's own `helm test` pod. Empty: from pods in the release's namespace. Egress is left
-  # alone: seshi reaches its bucket and sources.
+  # release's own `helm test` pod. Empty: from pods in the release's namespace. For a separate
+  # worker pod (api.replicas above 1, or api.autoscaling.enabled) the chart adds a policy that
+  # allows no ingress. Egress is left alone: seshi reaches its bucket and sources.
   enabled: false
   ingressFrom: []
 
@@ -201,8 +202,9 @@ securityContext:
     drop: [ALL]
 
 # A starting point, not a measurement: peak memory follows limits.max_upload_bytes (a single 30MiB
-# upload can peak near 500MiB) and search.backend: lance (API pods ~1Gi, worker 1.5–2Gi + ~268Mi
-# in /tmp). Size worker.resources separately when running split roles with LanceDB.
+# upload can peak near 500MiB) and search.backend: lance. Under heavy upload and search load on
+# a LanceDB index, API pods reached 2.3Gi and the worker passed 3Gi, each with ~268Mi more in
+# /tmp. Size worker.resources separately when running split roles with LanceDB.
 resources:
   requests:
     cpu: 100m
@@ -213,7 +215,8 @@ resources:
 # and this with it: raised alone, it gives a request no more time.
 terminationGracePeriodSeconds: 30
 
-# Overrides for the probes' timings, merged over the chart's.
+# Overrides for the probes' timings, merged over the chart's: liveness and readiness wait 5
+# seconds for /healthz, and liveness restarts the container after 6 misses, 10 seconds apart.
 probes:
   startup: {}
   liveness: {}
