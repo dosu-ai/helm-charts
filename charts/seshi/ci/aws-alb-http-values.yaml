@@ -1,0 +1,13 @@
+# The ALB preset without a certificate: HTTP on port 80, with no HTTPS listener or redirect.
+store:
+  url: s3://example-seshi-sessions
+  region: us-east-1
+loadBalancer:
+  preset: aws-alb
+ingress:
+  enabled: true
+  hosts:
+    - host: seshi.example.com
+      paths:
+        - path: /
+          pathType: Prefix

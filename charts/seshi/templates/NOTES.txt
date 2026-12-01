@@ -1,8 +1,10 @@
 {{- if include "seshi.provisionOnly" . }}
 The release has created the ACK resources for {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
-Wait for the Bucket, Role and PodIdentityAssociation to report ACK.ResourceSynced=True and
-for the association to propagate. Then upgrade with cloud.aws.provisionOnly=false. Set
-bootstrap.runOnUpgrade=true on that upgrade if you want the Job to create the first tokens.
+Wait for the Bucket, Role and PodIdentityAssociation to report ACK.ResourceSynced=True. Then
+wait until a new pod as the ServiceAccount {{ include "seshi.serviceAccountName" . }} gets AWS_CONTAINER_CREDENTIALS_FULL_URI
+(README.md, "EKS with ACK"), because ResourceSynced does not mean EKS injects credentials yet.
+Then upgrade with cloud.aws.provisionOnly=false. Set bootstrap.runOnUpgrade=true on that
+upgrade if you want the Job to create the first tokens.
 {{- else }}
 seshi {{ .Chart.AppVersion }} is starting as {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
 
@@ -54,7 +56,7 @@ A second `admin init` exits 6: the store already has an admin.
 {{- if and (not (include "seshi.useDataClaim" .)) $searchEnabled (ne $searchBackend "lance") }}
 
 The search index is on an emptyDir. It rebuilds after each restart.
-{{- if eq (include "seshi.readinessPath" (dict "root" . "server" true)) "/readyz" }}
+{{- if eq (include "seshi.finalReadinessPath" (dict "root" . "server" true)) "/readyz" }}
 API pods wait for the index before entering the Service.
 {{- else }}
 Search requests can return 503 index_building during the rebuild.

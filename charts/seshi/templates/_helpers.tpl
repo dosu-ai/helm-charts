@@ -120,11 +120,30 @@ app.kubernetes.io/component: server
 {{- fail "api.replicas above 1 or api.autoscaling.enabled with persistence.enabled: one claim cannot serve several API pods, so each keeps /data on an emptyDir" }}
 {{- end }}
 {{- end }}
+{{- /* Settings the chart's own checks read. A SESHI_* variable would change them after the
+checks ran, so they come from the values alone. */}}
+{{- $reserved := dict "SESHI_SEARCH__BACKEND" "config.search.backend" "SESHI_SEARCH__LANCE__URI" "config.search.lance.uri" "SESHI_SEARCH__LANCE__ENDPOINT" "config.search.lance.endpoint" "SESHI_STORE__ENDPOINT" "store.endpoint" "SESHI_SERVER__SHUTDOWN_GRACE" "config.server.shutdown_grace" }}
+{{- range .Values.extraEnv }}
+{{- $value := get $reserved (upper (toString .name)) }}
+{{- if $value }}
+{{- fail (printf "extraEnv: %s would change %s after the chart checked it; set %s in the values instead" .name $value $value) }}
+{{- end }}
+{{- end }}
+{{- $tag := include "seshi.imageTag" . }}
+{{- if include "seshi.imageBefore037" . }}
+{{- if eq (include "seshi.finalReadinessPath" (dict "root" . "server" true)) "/readyz" }}
+{{- fail (printf "the API pods' readiness probe checks /readyz, which seshi serves from 0.37.0, but image.tag is %s: set probes.readinessPath=/healthz, or run seshi 0.37.0 or later" $tag) }}
+{{- end }}
+{{- if hasKey $server "shutdown_grace" }}
+{{- fail (printf "config.server.shutdown_grace is a seshi 0.37.0 setting, but image.tag is %s: remove it, or run seshi 0.37.0 or later" $tag) }}
+{{- end }}
+{{- end }}
 {{- $grace := int (include "seshi.terminationGracePeriodSeconds" .) }}
 {{- $drain := int .Values.api.drainSeconds }}
 {{- $shutdown := int (include "seshi.shutdownGraceMillis" .) }}
-{{- if le (mul $grace 1000) (add (mul $drain 1000) (max 5000 $shutdown) 10000) }}
-{{- fail "terminationGracePeriodSeconds must exceed api.drainSeconds + max(server.shutdown_grace, 5s) + 10s" }}
+{{- $need := add (mul $drain 1000) (max 5000 $shutdown) 10000 }}
+{{- if lt (mul $grace 1000) $need }}
+{{- fail (printf "terminationGracePeriodSeconds is %d: it must be at least %d, the sum of api.drainSeconds, the larger of config.server.shutdown_grace and 5s, and 10s for cleanup" $grace (div (add $need 999) 1000)) }}
 {{- end }}
 {{- include "seshi.validateCloud" . }}
 {{- $hpa := .Values.api.autoscaling | default dict }}
@@ -429,14 +448,41 @@ release upgraded from chart 0.2.0 with --reuse-values. */}}
 {{- $ms }}
 {{- end }}
 
+{{/* The image's tag: image.tag, or the chart's appVersion when it is empty. */}}
+{{- define "seshi.imageTag" -}}
+{{- toString (default .Chart.AppVersion .Values.image.tag) }}
+{{- end }}
+
+{{/* "true" when the image is a seshi release before 0.37.0, which has no /readyz and no
+server.shutdown_grace. A digest, or a tag that is not a version, cannot be judged, so it
+counts as current. */}}
+{{- define "seshi.imageBefore037" -}}
+{{- $tag := include "seshi.imageTag" . }}
+{{- if and (not .Values.image.digest) (regexMatch `^v?[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$` $tag) (semverCompare "<0.37.0-0" $tag) }}true{{ end }}
+{{- end }}
+
+{{/* The readiness path before probes.readiness is merged over it. Takes (dict "root" $
+"server" bool). Split API pods wait on /readyz when the image serves it. */}}
 {{- define "seshi.readinessPath" -}}
 {{- if and .server .root.Values.probes.readinessPath -}}
 {{- .root.Values.probes.readinessPath -}}
-{{- else if and .server (include "seshi.splitRoles" .root) -}}
+{{- else if and .server (include "seshi.splitRoles" .root) (not (include "seshi.imageBefore037" .root)) -}}
 /readyz
 {{- else -}}
 /healthz
 {{- end -}}
+{{- end }}
+
+{{/* The readiness probe as the pod gets it: the chart's, with probes.readiness merged over it.
+Takes (dict "root" $ "server" bool). */}}
+{{- define "seshi.readinessProbe" -}}
+{{- $default := dict "httpGet" (dict "path" (include "seshi.readinessPath" .) "port" "http") "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 3 }}
+{{- toYaml (mergeOverwrite $default (deepCopy (.root.Values.probes.readiness | default dict))) }}
+{{- end }}
+
+{{/* The path the final readiness probe checks, after a legacy probes.readiness.httpGet.path. */}}
+{{- define "seshi.finalReadinessPath" -}}
+{{- (fromYaml (include "seshi.readinessProbe" .)).httpGet | default dict | dig "path" "" }}
 {{- end }}
 
 {{- define "seshi.localLance" -}}

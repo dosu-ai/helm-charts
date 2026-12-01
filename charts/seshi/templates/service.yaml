@@ -1,4 +1,8 @@
 {{- $nlb := eq (.Values.loadBalancer | default dict).preset "aws-nlb" }}
+{{- $annotations := fromYaml (include "seshi.serviceAnnotations" .) | default dict }}
+{{- /* IP targets reach the pods directly. A service.annotations override to instance targets
+sends traffic through NodePorts, so the Service keeps them. */}}
+{{- $instanceTargets := eq (toString (get $annotations "service.beta.kubernetes.io/aws-load-balancer-nlb-target-type")) "instance" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -14,7 +18,7 @@ spec:
   {{- with ternary "service.k8s.aws/nlb" (.Values.service.loadBalancerClass | default "") $nlb }}
   loadBalancerClass: {{ . | quote }}
   {{- end }}
-  {{- if $nlb }}
+  {{- if and $nlb (not $instanceTargets) }}
   allocateLoadBalancerNodePorts: false
   {{- end }}
   ports:

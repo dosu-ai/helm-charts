@@ -78,6 +78,7 @@
 {{- define "seshi.albCertificate" -}}
 {{- $lb := .Values.loadBalancer | default dict }}
 {{- if eq $lb.preset "aws-alb" }}
-{{- coalesce (get (.Values.ingress.annotations | default dict) "alb.ingress.kubernetes.io/certificate-arn") ($lb.awsAlb | default dict).certificateArn }}
+{{- /* coalesce gives nil when both are empty, which would print as "<no value>". */}}
+{{- coalesce (get (.Values.ingress.annotations | default dict) "alb.ingress.kubernetes.io/certificate-arn") ($lb.awsAlb | default dict).certificateArn | default "" }}
 {{- end }}
 {{- end }}

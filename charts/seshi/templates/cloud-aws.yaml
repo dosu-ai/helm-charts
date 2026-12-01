@@ -9,12 +9,31 @@
 {{- $role := printf "seshi-%s" (printf "%s/%s/%s" $cluster .Release.Namespace .Release.Name | sha256sum | trunc 24) }}
 {{- $bucketARN := printf "arn:%s:s3:::%s" $partition $bucket }}
 {{- $prefix := trimAll "/" (trimPrefix (printf "s3://%s" $bucket) .Values.store.url) }}
-{{- $objectPrefix := ternary (printf "%s/" $prefix) "" (ne $prefix "") }}
-{{- $list := dict "Effect" "Allow" "Action" "s3:ListBucket" "Resource" $bucketARN }}
-{{- if $prefix }}
-{{- $_ := set $list "Condition" (dict "StringLike" (dict "s3:prefix" (printf "%s/*" $prefix))) }}
+{{- /* The prefixes the role reaches: the store's, and a LanceDB index moved elsewhere in the same
+bucket with config.search.lance.uri. Without a uri, the index is under the store's prefix. An
+index in another bucket brings its own keys (_cloud.tpl refuses it otherwise). */}}
+{{- $prefixes := list $prefix }}
+{{- $search := (.Values.config | default dict).search | default dict }}
+{{- $lanceURI := toString (($search.lance | default dict).uri | default "") }}
+{{- if and (eq (toString $search.backend) "lance") (hasPrefix "s3://" $lanceURI) (eq (include "seshi.bucket" $lanceURI) $bucket) }}
+{{- $lancePrefix := trimAll "/" (trimPrefix (printf "s3://%s" $bucket) $lanceURI) }}
+{{- if and $prefix (ne $lancePrefix $prefix) (not (hasPrefix (printf "%s/" $prefix) $lancePrefix)) }}
+{{- $prefixes = append $prefixes $lancePrefix }}
 {{- end }}
-{{- $objects := dict "Effect" "Allow" "Action" (list "s3:GetObject" "s3:PutObject" "s3:DeleteObject" "s3:AbortMultipartUpload" "s3:ListMultipartUploadParts") "Resource" (printf "%s/%s*" $bucketARN $objectPrefix) }}
+{{- end }}
+{{- $list := dict "Effect" "Allow" "Action" "s3:ListBucket" "Resource" $bucketARN }}
+{{- $objectResources := list }}
+{{- if has "" $prefixes }}
+{{- $objectResources = list (printf "%s/*" $bucketARN) }}
+{{- else }}
+{{- $patterns := list }}
+{{- range $prefixes }}
+{{- $patterns = append $patterns (printf "%s/*" .) }}
+{{- $objectResources = append $objectResources (printf "%s/%s/*" $bucketARN .) }}
+{{- end }}
+{{- $_ := set $list "Condition" (dict "StringLike" (dict "s3:prefix" (ternary (first $patterns) $patterns (eq (len $patterns) 1)))) }}
+{{- end }}
+{{- $objects := dict "Effect" "Allow" "Action" (list "s3:GetObject" "s3:PutObject" "s3:DeleteObject" "s3:AbortMultipartUpload" "s3:ListMultipartUploadParts") "Resource" (ternary (first $objectResources) $objectResources (eq (len $objectResources) 1)) }}
 {{- $location := dict "Effect" "Allow" "Action" "s3:GetBucketLocation" "Resource" $bucketARN }}
 {{- $statements := list $list $objects $location }}
 {{- if $aws.kmsKeyArn }}

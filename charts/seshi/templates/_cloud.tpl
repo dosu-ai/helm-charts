@@ -36,6 +36,25 @@
 {{- if or .Values.store.endpoint (regexMatch `/\.{1,2}(/|$)` .Values.store.url) (not (regexMatch `^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](/[A-Za-z0-9._-]+)*/?$` .Values.store.url)) }}
 {{- fail "cloud.aws.enabled needs an AWS s3://bucket[/prefix] store.url with letters, digits, dots, underscores or hyphens in prefix segments and no store.endpoint" }}
 {{- end }}
+{{- $bucket := include "seshi.bucket" .Values.store.url }}
+{{- if contains "." $bucket }}
+{{- fail (printf "cloud.aws.enabled: the bucket name %s has a dot. seshi reaches S3 over virtual-hosted HTTPS, and AWS's certificate does not cover dotted bucket names: choose a name without dots" $bucket) }}
+{{- end }}
+{{- if hasKey (.Values.serviceAccount.annotations | default dict) "eks.amazonaws.com/role-arn" }}
+{{- fail "cloud.aws.enabled uses EKS Pod Identity: remove the IRSA annotation eks.amazonaws.com/role-arn from serviceAccount.annotations, because seshi 0.37.0 does not start with both" }}
+{{- end }}
+{{- $search := (.Values.config | default dict).search | default dict }}
+{{- $lance := $search.lance | default dict }}
+{{- if and (eq (toString $search.backend) "lance") $lance.uri }}
+{{- $uri := toString $lance.uri }}
+{{- if and (hasPrefix "s3://" $uri) (eq (include "seshi.bucket" $uri) $bucket) }}
+{{- if or (regexMatch `/\.{1,2}(/|$)` $uri) (not (regexMatch `^s3://[^/]+(/[A-Za-z0-9._-]+)*/?$` $uri)) }}
+{{- fail "config.search.lance.uri: a prefix in the store's bucket takes letters, digits, dots, underscores or hyphens in each segment" }}
+{{- end }}
+{{- else if not (or (hasPrefix "/" $uri) (hasPrefix "file:" $uri) $lance.credentials) }}
+{{- fail (printf "config.search.lance.uri %s is outside the bucket %s, and the chart's IAM role reaches only that bucket: put the index under s3://%s/, or give its keys in config.search.lance.credentials" $uri $bucket $bucket) }}
+{{- end }}
+{{- end }}
 {{- $region := required "cloud.aws.enabled needs store.region" .Values.store.region }}
 {{- if hasPrefix "cn-" $region }}
 {{- fail "seshi 0.37.0 does not derive S3 endpoints for AWS China regions" }}

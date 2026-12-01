@@ -4,6 +4,13 @@
 {{- $ksa := include "seshi.serviceAccountName" . }}
 {{- $gsa := include "seshi.gcpAccount" . }}
 {{- $linked := eq $gcp.identity "serviceAccount" }}
+{{- $bucket := include "seshi.bucket" .Values.store.url }}
+{{- $gsaEmail := printf "%s@%s.iam.gserviceaccount.com" $gsa $gcp.projectId }}
+{{- $member := printf "principal://iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/%s.svc.id.goog/subject/ns/%s/sa/%s" $gcp.projectNumber $gcp.projectId .Release.Namespace $ksa }}
+{{- if $linked }}
+{{- $member = printf "serviceAccount:%s" $gsaEmail }}
+{{- end }}
+{{- $bucketRole := "roles/storage.objectUser" }}
 apiVersion: storage.cnrm.cloud.google.com/v1beta1
 kind: StorageBucket
 metadata:
@@ -16,33 +23,31 @@ metadata:
     cnrm.cloud.google.com/project-id: {{ $gcp.projectId | quote }}
     cnrm.cloud.google.com/deletion-policy: {{ $gcp.deletionPolicy | default "abandon" | quote }}
 spec:
-  resourceID: {{ include "seshi.bucket" .Values.store.url | quote }}
+  resourceID: {{ $bucket | quote }}
   location: {{ $gcp.location | quote }}
   uniformBucketLevelAccess: true
   publicAccessPrevention: enforced
   versioning:
     enabled: {{ ne $gcp.versioning false }}
 ---
+# The binding names the bucket by its Cloud Storage name, not by the StorageBucket object. Helm
+# may delete that object first on uninstall, and Config Connector can then treat a binding that
+# refers to it as already gone, which would leave the grant on an abandoned bucket. On install,
+# the binding retries until the bucket exists. Its spec is immutable, so its name is a hash of
+# the bucket, role and member: a new identity makes a new binding, and Helm deletes the old one.
 apiVersion: iam.cnrm.cloud.google.com/v1beta1
 kind: IAMPolicyMember
 metadata:
-  name: {{ include "seshi.suffixed" (dict "root" . "suffix" (ternary "bucket-gsa" "bucket-ksa" $linked)) | quote }}
+  name: {{ include "seshi.suffixed" (dict "root" . "suffix" (printf "bucket-%s" (printf "%s\n%s\n%s" $bucket $bucketRole $member | sha256sum | trunc 10))) | quote }}
   namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
 spec:
   resourceRef:
-    apiVersion: storage.cnrm.cloud.google.com/v1beta1
     kind: StorageBucket
-    name: {{ $name | quote }}
-  role: roles/storage.objectUser
-  {{- if $linked }}
-  memberFrom:
-    serviceAccountRef:
-      name: {{ $gsa | quote }}
-  {{- else }}
-  member: {{ printf "principal://iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/%s.svc.id.goog/subject/ns/%s/sa/%s" $gcp.projectNumber $gcp.projectId .Release.Namespace $ksa | quote }}
-  {{- end }}
+    external: {{ $bucket | quote }}
+  role: {{ $bucketRole }}
+  member: {{ $member | quote }}
 {{- if $linked }}
 ---
 apiVersion: iam.cnrm.cloud.google.com/v1beta1
@@ -57,10 +62,14 @@ metadata:
 spec:
   displayName: seshi workload identity
 ---
+# This binding lives on the IAM service account, which Config Connector deletes with the release
+# (no deletion-policy annotation), and its grants with it. Referring to the object by name makes
+# the binding wait for the account on install.
+{{- $wiMember := printf "serviceAccount:%s.svc.id.goog[%s/%s]" $gcp.projectId .Release.Namespace $ksa }}
 apiVersion: iam.cnrm.cloud.google.com/v1beta1
 kind: IAMPolicyMember
 metadata:
-  name: {{ include "seshi.suffixed" (dict "root" . "suffix" "workload-identity") | quote }}
+  name: {{ include "seshi.suffixed" (dict "root" . "suffix" (printf "wi-%s" (printf "%s\n%s\n%s" $gsaEmail "roles/iam.workloadIdentityUser" $wiMember | sha256sum | trunc 10))) | quote }}
   namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
@@ -70,6 +79,6 @@ spec:
     kind: IAMServiceAccount
     name: {{ $gsa | quote }}
   role: roles/iam.workloadIdentityUser
-  member: {{ printf "serviceAccount:%s.svc.id.goog[%s/%s]" $gcp.projectId .Release.Namespace $ksa | quote }}
+  member: {{ $wiMember | quote }}
 {{- end }}
 {{- end }}

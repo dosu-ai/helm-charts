@@ -98,7 +98,9 @@ spec:
             - --set
             # Kubernetes expands $(NAME) in args; $$ keeps a $ in the URL as seshi.toml has it.
             - {{ printf "store.url=%s" $values.store.url | replace "$" "$$" | quote }}
-            {{- if hasKey (($values.config | default dict).server | default dict) "shutdown_grace" }}
+            {{- /* Always passed, so the budget the chart checked is the one seshi uses. Releases
+            before 0.37.0 have no such setting and stop within 5 seconds. */}}
+            {{- if not (include "seshi.imageBefore037" $root) }}
             - --set
             - {{ printf "server.shutdown_grace=%sms" (include "seshi.shutdownGraceMillis" $root) | quote }}
             {{- end }}
@@ -119,7 +121,7 @@ spec:
           livenessProbe:
             {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 10 "timeoutSeconds" 5 "failureThreshold" 6) (deepCopy $values.probes.liveness)) | nindent 12 }}
           readinessProbe:
-            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" (include "seshi.readinessPath" (dict "root" $root "server" $server)) "port" "http") "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 3) (deepCopy $values.probes.readiness)) | nindent 12 }}
+            {{- include "seshi.readinessProbe" (dict "root" $root "server" $server) | nindent 12 }}
           {{- if and $server (gt (int $values.api.drainSeconds) 0) }}
           # seshi closes its listener on SIGTERM, while the Service and kube-proxy may still send
           # it requests for a moment. The pod keeps serving for drainSeconds first.

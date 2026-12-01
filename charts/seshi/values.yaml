@@ -161,8 +161,11 @@ emptyDir:
   # Limit for /tmp, where LanceDB unpacks its native addon and seshi caches runtime config.
   tmpSizeLimit: ""
 
-# More environment for the seshi container (and the bootstrap Job's seshi steps). A SESHI_* name must be a real setting: seshi
-# refuses to start on one it does not know.
+# More environment for the seshi container (and the bootstrap Job's seshi steps). A SESHI_* name
+# must be a real setting: seshi refuses to start on one it does not know. The chart refuses
+# SESHI_SEARCH__BACKEND, SESHI_SEARCH__LANCE__URI, SESHI_SEARCH__LANCE__ENDPOINT,
+# SESHI_STORE__ENDPOINT and SESHI_SERVER__SHUTDOWN_GRACE, which its own checks read: set them in
+# config and store. Keep them out of envFrom too.
 extraEnv: []
 # Secret and ConfigMap environment sources for seshi containers.
 envFrom: []
@@ -248,9 +251,10 @@ resources:
     cpu: 100m
     memory: 256Mi
 
-# Seconds before Kubernetes kills a stopping pod. Null uses 30. Allow preStop, the greater
-# of config.server.shutdown_grace (seshi defaults to 5s) and 5s for jobs, plus more than 10s
-# for cleanup. Set config.server.shutdown_grace to give requests in flight more time.
+# Seconds before Kubernetes kills a stopping pod. Null uses 30. At least api.drainSeconds, plus
+# the greater of config.server.shutdown_grace (seshi defaults to 5s) and 5s for jobs, plus 10s
+# for cleanup: 20 with the defaults. Set config.server.shutdown_grace to give requests in flight
+# more time.
 terminationGracePeriodSeconds: 30
 
 # Kubernetes probe overrides. Liveness and startup default to /healthz.
@@ -259,7 +263,9 @@ probes:
   liveness: {}
   readiness: {}
   # API path. Empty uses /readyz for multiple replicas or HPA, and /healthz for one replica.
-  # An explicit readiness.httpGet.path takes precedence for backward compatibility.
+  # seshi serves /readyz from 0.37.0: an older image.tag uses /healthz. Set /healthz here when a
+  # digest or an unversioned tag runs an older release. An explicit readiness.httpGet.path
+  # takes precedence for backward compatibility.
   readinessPath: ""
 
 # PodDisruptionBudget (policy/v1) for the API pods. Set minAvailable or maxUnavailable, not both:
@@ -292,7 +298,9 @@ cloud:
     enabled: false
     # First install only. Wait for ACK before starting seshi and its bootstrap Job.
     provisionOnly: false
-    # EKS cluster name and 12-digit account ID. The cluster and bucket use store.region.
+    # EKS cluster name and 12-digit account ID. The cluster and bucket use store.region. The
+    # bucket name in store.url cannot contain dots, and serviceAccount.annotations cannot carry
+    # the IRSA annotation eks.amazonaws.com/role-arn.
     clusterName: ""
     accountId: ""
     # AWS ARN partition. Use aws for commercial regions or aws-us-gov for GovCloud.
@@ -332,6 +340,7 @@ loadBalancer:
   connectionDrainingSeconds: 30
   awsAlb:
     # ACM certificate ARN. The chart adds listeners on 80 and 443 and redirects to HTTPS.
+    # Empty: HTTP on port 80 only.
     certificateArn: ""
   gkeGateway:
     # Name of an existing single-cluster Gateway, required for gke-gateway.
