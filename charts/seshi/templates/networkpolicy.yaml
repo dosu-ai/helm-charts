@@ -30,4 +30,24 @@ spec:
       ports:
         - port: http
           protocol: TCP
+{{- if include "seshi.splitRoles" . }}
+---
+# The worker pod serves only /healthz, to the kubelet on its own node, which a NetworkPolicy
+# never stops: nothing else may connect to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "seshi.suffixed" (dict "root" . "suffix" "worker") | quote }}
+  labels:
+    {{- include "seshi.releaseLabels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "seshi.name" . | quote }}
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      app.kubernetes.io/component: worker
+  policyTypes: [Ingress]
+  ingress: []
+{{- end }}
 {{- end }}

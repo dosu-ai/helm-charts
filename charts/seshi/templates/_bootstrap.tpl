@@ -248,6 +248,13 @@ touch /work/attempted
 seshi admin init --json --owner "$BOOTSTRAP_OWNER" --set "store.url=$STORE_URL" >/work/init.json 2>/work/init.err
 code=$?
 [ "$code" -eq 0 ] && exit 0
+# Exit 3: seshi could not start (its config, or a bucket it could not reach or was refused by),
+# so it made no token. The next try is a first try again, not one that follows a mint.
+if [ "$code" -eq 3 ]; then
+  rm -f /work/attempted
+  cat /work/init.err >&2
+  exit "$code"
+fi
 if grep -q 'already set up' /work/init.err; then
   if [ -e /work/was-minting ]; then
     echo "An earlier attempt made the store's first tokens but never saved them, so they are lost." >&2
