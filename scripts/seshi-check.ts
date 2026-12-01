@@ -36,11 +36,166 @@ const CONCURRENCY = Math.min(8, Math.max(2, availableParallelism()));
 
 const S3 = ["--set", "store.url=s3://b/p"];
 
+const ACK_APIS = [
+  "s3.services.k8s.aws/v1alpha1",
+  "iam.services.k8s.aws/v1alpha1",
+  "eks.services.k8s.aws/v1alpha1",
+];
+const KCC_APIS = ["storage.cnrm.cloud.google.com/v1beta1", "iam.cnrm.cloud.google.com/v1beta1"];
+const FIXTURE_APIS: Record<string, string[]> = {
+  "ack-nlb-values.yaml": ACK_APIS,
+  "ack-lance-values.yaml": ACK_APIS,
+  "gke-ingress-values.yaml": [...KCC_APIS, "cloud.google.com/v1"],
+  "gke-gateway-values.yaml": [...KCC_APIS, "gateway.networking.k8s.io/v1", "networking.gke.io/v1"],
+};
+const apiFlags = (apis: string[]) => apis.flatMap((api) => ["--api-versions", api]);
+const ACK = ["-f", join(CI_VALUES, "ack-nlb-values.yaml"), ...apiFlags(ACK_APIS)];
+
+/** SESHI_* variables the chart's own checks read, and the value that sets each instead. */
+const RESERVED_ENV: Record<string, string> = {
+  SESHI_SEARCH__BACKEND: "config.search.backend",
+  SESHI_SEARCH__LANCE__URI: "config.search.lance.uri",
+  SESHI_SEARCH__LANCE__ENDPOINT: "config.search.lance.endpoint",
+  SESHI_STORE__ENDPOINT: "store.endpoint",
+  SESHI_SERVER__SHUTDOWN_GRACE: "config.server.shutdown_grace",
+};
+
 /** Values the chart must refuse, each with what its error must say. values.schema.json refuses
  * some before the templates do, and Helm 3 and 4 word that differently, so the expected text
  * is the part both share. */
 const REFUSED: { name: string; args: string[]; error: string }[] = [
   { name: "no store", args: [], error: "store.url is required" },
+  {
+    name: "a local LanceDB index with several API pods",
+    args: [
+      ...S3,
+      "--set",
+      "config.search.backend=lance,config.search.lance.uri=file:///data/lance,api.replicas=3",
+    ],
+    error: "need a shared index",
+  },
+  {
+    name: "a local LanceDB index with HPA",
+    args: [
+      ...S3,
+      "--set",
+      "config.search.backend=lance,config.search.lance.uri=/data/lance,api.autoscaling.enabled=true",
+    ],
+    error: "need a shared index",
+  },
+  {
+    name: "an API shutdown without time for cleanup",
+    args: [...S3, "--set", "config.server.shutdown_grace=30s,terminationGracePeriodSeconds=44"],
+    error: "terminationGracePeriodSeconds is 44: it must be at least 45",
+  },
+  {
+    name: "a grace period below the defaults' 20 seconds",
+    args: [...S3, "--set", "terminationGracePeriodSeconds=19"],
+    error: "terminationGracePeriodSeconds is 19: it must be at least 20",
+  },
+  ...Object.entries(RESERVED_ENV).map(([name, value]) => ({
+    name: `${name} in extraEnv`,
+    args: [...S3, "--set", `extraEnv[0].name=${name}`, "--set", "extraEnv[0].value=x"],
+    error: `extraEnv: ${name} would change ${value}`,
+  })),
+  {
+    name: "/readyz on an image before 0.37.0",
+    args: [...S3, "--set", "api.replicas=2,image.tag=0.36.1,probes.readinessPath=/readyz"],
+    error: "which seshi serves from 0.37.0, but image.tag is 0.36.1",
+  },
+  {
+    name: "a legacy /readyz probe override on an image before 0.37.0",
+    args: [...S3, "--set", "image.tag=v0.36.1,probes.readiness.httpGet.path=/readyz"],
+    error: "which seshi serves from 0.37.0, but image.tag is v0.36.1",
+  },
+  {
+    name: "server.shutdown_grace on an image before 0.37.0",
+    args: [...S3, "--set", "image.tag=0.36.1,config.server.shutdown_grace=10s"],
+    error: "config.server.shutdown_grace is a seshi 0.37.0 setting",
+  },
+  {
+    name: "S3_ENDPOINT in managed AWS",
+    args: [...ACK, "--set", "extraEnv[0].name=S3_ENDPOINT,extraEnv[0].value=http://rustfs:9000"],
+    error: "extraEnv: S3_ENDPOINT would change store.endpoint",
+  },
+  {
+    name: "STORAGE_EMULATOR_HOST in managed GCP",
+    args: [
+      "-f",
+      join(CI_VALUES, "gke-ingress-values.yaml"),
+      ...apiFlags([...KCC_APIS, "cloud.google.com/v1"]),
+      "--set",
+      "extraEnv[0].name=STORAGE_EMULATOR_HOST,extraEnv[0].value=http://gcs:4443",
+    ],
+    error: "extraEnv: STORAGE_EMULATOR_HOST would change store.endpoint",
+  },
+  {
+    name: "a dotted bucket name in managed AWS",
+    args: [...ACK, "--set", "store.url=s3://example.seshi.sessions/production"],
+    error: "has a dot",
+  },
+  {
+    name: "the IRSA annotation in managed AWS",
+    args: [
+      ...ACK,
+      "--set-json",
+      'serviceAccount.annotations={"eks.amazonaws.com/role-arn":"arn:aws:iam::123456789012:role/old"}',
+    ],
+    error: "remove the IRSA annotation eks.amazonaws.com/role-arn",
+  },
+  {
+    name: "a LanceDB index in another bucket in managed AWS",
+    args: [...ACK, "--set", "config.search.backend=lance,config.search.lance.uri=s3://other/index"],
+    error: "the chart's IAM role reaches only that bucket",
+  },
+  {
+    name: "a LanceDB index on another cloud in managed AWS",
+    args: [...ACK, "--set", "config.search.backend=lance,config.search.lance.uri=gs://other/index"],
+    error: "the chart's IAM role reaches only that bucket",
+  },
+  {
+    name: "a LanceDB index climbing out of its prefix in managed AWS",
+    args: [
+      ...ACK,
+      "--set",
+      "config.search.backend=lance,config.search.lance.uri=s3://example-seshi-sessions/../index",
+    ],
+    error: "a prefix in the store's bucket takes",
+  },
+  {
+    name: "zero seshi shutdown grace",
+    args: [...S3, "--set", "config.server.shutdown_grace=0s"],
+    error: "shutdown_grace must be above 0",
+  },
+  {
+    name: "a load balancer class on a ClusterIP Service",
+    args: [...S3, "--set", "service.loadBalancerClass=service.k8s.aws/nlb"],
+    error: "requires service.type=LoadBalancer",
+  },
+  {
+    name: "a chart-managed AWS bucket without ACK",
+    args: ["-f", join(CI_VALUES, "ack-nlb-values.yaml")],
+    error: "needs the s3.services.k8s.aws/v1alpha1 API",
+  },
+  {
+    name: "a chart-managed GCP bucket without Config Connector",
+    args: ["-f", join(CI_VALUES, "gke-ingress-values.yaml")],
+    error: "needs the storage.cnrm.cloud.google.com/v1beta1 API",
+  },
+  {
+    name: "a GKE Ingress without BackendConfig",
+    args: ["-f", join(CI_VALUES, "gke-ingress-values.yaml"), ...apiFlags(KCC_APIS)],
+    error: "needs the cloud.google.com/v1 API",
+  },
+  {
+    name: "a GKE Gateway without networking policies",
+    args: [
+      "-f",
+      join(CI_VALUES, "gke-gateway-values.yaml"),
+      ...apiFlags([...KCC_APIS, "gateway.networking.k8s.io/v1"]),
+    ],
+    error: "needs the networking.gke.io/v1 API",
+  },
   {
     name: "a file store without a claim",
     args: ["--set", "store.url=file:///data/store"],
@@ -446,6 +601,7 @@ interface Container {
   name: string;
   image: string;
   args?: string[];
+  readinessProbe?: { httpGet?: { path?: string } };
   env?: EnvVar[];
   resources?: { requests?: Record<string, string> };
   volumeMounts?: { name: string; mountPath: string; subPath?: string }[];
@@ -475,11 +631,19 @@ interface Scaling {
   minAvailable?: number | string;
   selector?: { matchLabels?: Record<string, string> };
 }
+interface Metadata {
+  name?: string;
+  annotations?: Record<string, string>;
+}
 interface Manifest {
   kind?: string;
-  metadata?: { name?: string };
+  metadata?: Metadata;
   data?: Record<string, string>;
-  spec?: PodSpec & Scaling & { template?: { spec?: PodSpec } };
+  spec?: PodSpec &
+    Scaling & {
+      loadBalancerClass?: string;
+      template?: { spec?: PodSpec; metadata?: Metadata };
+    };
 }
 
 async function run(cmd: string[], stdin?: string) {
@@ -627,7 +791,10 @@ async function checkValues(file: string, scratch: string): Promise<string> {
   const values = join(CI_VALUES, file);
   const [, rendered] = await Promise.all([
     must(["helm", "lint", CHART, "-f", values, "--strict"], `helm lint -f ${file}`),
-    must(["helm", "template", RELEASE, CHART, "-f", values], `helm template -f ${file}`),
+    must(
+      ["helm", "template", RELEASE, CHART, "-f", values, ...apiFlags(FIXTURE_APIS[file] ?? [])],
+      `helm template -f ${file}`,
+    ),
   ]);
   const docs = manifests(rendered);
 
@@ -641,6 +808,20 @@ async function checkValues(file: string, scratch: string): Promise<string> {
 
   checkRoles(file, docs);
   if (file === "scale-values.yaml") checkScale(docs);
+  if (file === "gke-ingress-values.yaml" && docs.some((d) => d.kind === "PersistentVolumeClaim")) {
+    throw new Error(`${file}: created a PVC for a remote LanceDB index`);
+  }
+  if (file === "gke-gateway-values.yaml") checkHookPods(docs);
+  if (file === "aws-alb-values.yaml") checkAlb(docs, true);
+  if (file === "aws-alb-http-values.yaml") checkAlb(docs, false);
+  if (file === "ack-nlb-values.yaml") checkNlb(docs, false);
+  if (file === "ack-lance-values.yaml") {
+    checkNlb(docs, true);
+    checkLanceGrant(docs);
+  }
+  if (file === "gke-ingress-values.yaml" || file === "gke-gateway-values.yaml") {
+    checkBucketBinding(file, docs);
+  }
   const deployment = docs.find((d) => d.kind === "Deployment");
   const spec = deployment && podSpec(deployment);
   const container = spec?.containers.find((c) => c.name === "seshi");
@@ -686,6 +867,207 @@ async function checkValues(file: string, scratch: string): Promise<string> {
     if (!origins.has(dropIn)) throw new Error(`seshi never read the drop-in ${dropIn}`);
   }
   return rendered;
+}
+
+function checkHookPods(docs: Manifest[]): void {
+  const job = find(docs, "Job", "seshi-bootstrap");
+  const test = find(docs, "Pod", "seshi-test");
+  for (const pod of [job.spec?.template, test]) {
+    if (!pod?.spec?.affinity || pod.metadata?.annotations?.["example.com/annotation"] !== "value") {
+      throw new Error("bootstrap and helm test must inherit affinity and podAnnotations");
+    }
+  }
+}
+
+/** The ALB preset adds HTTPS and the redirect only with a certificate. */
+function checkAlb(docs: Manifest[], https: boolean): void {
+  const annotations = find(docs, "Ingress", RELEASE).metadata?.annotations ?? {};
+  for (const key of ["certificate-arn", "listen-ports", "ssl-redirect"]) {
+    const value = annotations[`alb.ingress.kubernetes.io/${key}`];
+    if ((value !== undefined && value !== "") !== https) {
+      throw new Error(`ALB ${https ? "with" : "without"} a certificate: ${key} is ${value}`);
+    }
+  }
+}
+
+/** IP targets turn NodePorts off; instance targets need them. */
+function checkNlb(docs: Manifest[], instance: boolean): void {
+  const spec = find(docs, "Service", RELEASE).spec as { allocateLoadBalancerNodePorts?: boolean };
+  const want = instance ? undefined : false;
+  if (spec.allocateLoadBalancerNodePorts !== want) {
+    throw new Error(
+      `NLB with ${instance ? "instance" : "IP"} targets: allocateLoadBalancerNodePorts is ${spec.allocateLoadBalancerNodePorts}`,
+    );
+  }
+}
+
+interface PolicyStatement {
+  Action: string | string[];
+  Resource: string | string[];
+  Condition?: { StringLike?: { "s3:prefix"?: string | string[] } };
+}
+
+/** A LanceDB index elsewhere in the store's bucket gets its own prefix in the role. */
+function checkLanceGrant(docs: Manifest[]): void {
+  const spec = find(docs, "Role", RELEASE).spec as { inlinePolicies?: Record<string, string> };
+  const policy = JSON.parse(spec.inlinePolicies?.["seshi-store"] ?? "{}") as {
+    Statement: PolicyStatement[];
+  };
+  const all = (v: string | string[] | undefined) => (v === undefined ? [] : [v].flat());
+  const list = policy.Statement.find((s) => s.Action === "s3:ListBucket");
+  const objects = policy.Statement.find((s) => all(s.Action).includes("s3:PutObject"));
+  for (const prefix of ["production", "search-index"]) {
+    if (!all(list?.Condition?.StringLike?.["s3:prefix"]).includes(`${prefix}/*`)) {
+      throw new Error(`the role cannot list ${prefix}/`);
+    }
+    if (!all(objects?.Resource).includes(`arn:aws:s3:::example-seshi-sessions/${prefix}/*`)) {
+      throw new Error(`the role cannot write ${prefix}/`);
+    }
+  }
+}
+
+interface PolicyMember {
+  resourceRef?: { kind?: string; name?: string; external?: string };
+  member?: string;
+}
+
+/** The bucket binding names the bucket by its Cloud Storage name, which outlives the
+ * StorageBucket object. */
+function checkBucketBinding(file: string, docs: Manifest[]): void {
+  const binding = docs.find(
+    (d) =>
+      d.kind === "IAMPolicyMember" &&
+      (d.spec as PolicyMember | undefined)?.resourceRef?.kind === "StorageBucket",
+  );
+  const ref = (binding?.spec as PolicyMember | undefined)?.resourceRef;
+  if (ref?.external !== "example-seshi-sessions" || ref.name !== undefined) {
+    throw new Error(`${file}: the bucket binding refers to ${JSON.stringify(ref)}`);
+  }
+}
+
+/** IAMPolicyMember specs are immutable, so another identity must give another object name. */
+async function checkBindingNames(): Promise<string[]> {
+  const outputs: string[] = [];
+  for (const file of ["gke-ingress-values.yaml", "gke-gateway-values.yaml"]) {
+    const apis = apiFlags(FIXTURE_APIS[file] ?? []);
+    const args = ["helm", "template", RELEASE, CHART, "-f", join(CI_VALUES, file), ...apis];
+    const [before, after] = await Promise.all([
+      must(args, `${file} bindings`),
+      must([...args, "--set", "serviceAccount.name=renamed"], `${file} renamed bindings`),
+    ]);
+    const names = (out: string) =>
+      manifests(out)
+        .filter((d) => d.kind === "IAMPolicyMember")
+        .map((d) => d.metadata?.name ?? "");
+    const kept = names(after).filter((name) => names(before).includes(name));
+    if (kept.length > 0) {
+      throw new Error(`${file}: a new ServiceAccount name kept the bindings ${kept.join(", ")}`);
+    }
+    outputs.push(before, after);
+  }
+  return outputs;
+}
+
+/** Readiness and shutdown follow the image: /readyz and server.shutdown_grace from seshi
+ * 0.37.0, /healthz and no flag before it, and 0.37.0 or later for what the chart cannot judge. */
+async function checkImageVersions(): Promise<string[]> {
+  const cases: { set: string[]; current: boolean }[] = [
+    { set: [], current: true },
+    { set: ["--set", "image.tag=0.36.1"], current: false },
+    { set: ["--set", "image.tag=v0.36.1-rc.1"], current: false },
+    { set: ["--set", "image.tag=0.37.0-rc.1"], current: true },
+    { set: ["--set", "image.tag=latest"], current: true },
+    { set: ["--set", "image.tag=0.37.0-rc.01"], current: true },
+    {
+      set: ["--set", "image.tag=0.36.1", "--set", `image.digest=sha256:${"0".repeat(64)}`],
+      current: false,
+    },
+    { set: ["--set", `image.digest=sha256:${"0".repeat(64)}`], current: true },
+  ];
+  return mapLimit(cases, CONCURRENCY, async ({ set, current }) => {
+    const what = `split roles with ${set.join(" ") || "the default image"}`;
+    const out = await must(
+      ["helm", "template", RELEASE, CHART, ...S3, "--set", "api.replicas=2", ...set],
+      what,
+    );
+    const docs = manifests(out);
+    const server = seshiContainer(find(docs, "Deployment", RELEASE));
+    const path = server.readinessProbe?.httpGet?.path;
+    if (path !== (current ? "/readyz" : "/healthz")) {
+      throw new Error(`${what}: API readiness checks ${path}`);
+    }
+    for (const name of [RELEASE, `${RELEASE}-worker`]) {
+      const args = seshiContainer(find(docs, "Deployment", name)).args ?? [];
+      if (args.includes("server.shutdown_grace=5000ms") !== current) {
+        throw new Error(`${what}: ${name} args are ${args.join(" ")}`);
+      }
+    }
+    return out;
+  });
+}
+
+async function checkCloudStaging(): Promise<string[]> {
+  const args = [
+    "helm",
+    "template",
+    RELEASE,
+    CHART,
+    "-f",
+    join(CI_VALUES, "ack-nlb-values.yaml"),
+    ...apiFlags(ACK_APIS),
+  ];
+  const [staged, running] = await Promise.all([
+    must([...args, "--set", "cloud.aws.provisionOnly=true"], "stage EKS resources"),
+    must([...args, "--is-upgrade"], "start seshi after staging EKS resources"),
+  ]);
+  const stagedDocs = manifests(staged);
+  for (const kind of ["Bucket", "Role", "PodIdentityAssociation", "ServiceAccount"]) {
+    const doc = find(stagedDocs, kind, RELEASE);
+    if (doc.metadata?.annotations?.["helm.sh/hook"]) {
+      throw new Error(`${kind} must be owned by the release`);
+    }
+  }
+  if (stagedDocs.some((doc) => ["Deployment", "Job", "Pod"].includes(doc.kind ?? ""))) {
+    throw new Error("staging EKS resources started pods before Pod Identity was ready");
+  }
+  const runningDocs = manifests(running);
+  find(runningDocs, "Deployment", RELEASE);
+  if (
+    find(runningDocs, "Job", "seshi-bootstrap").metadata?.annotations?.["helm.sh/hook"] !==
+    "post-install,post-upgrade"
+  ) {
+    throw new Error("the staged EKS install cannot bootstrap on upgrade");
+  }
+  return [staged, running];
+}
+
+async function checkProbeAndServiceOverrides(): Promise<string[]> {
+  const base = ["helm", "template", RELEASE, CHART, ...S3];
+  const [defaulted, overridden] = await Promise.all([
+    must(base, "single API pod readiness"),
+    must(
+      [
+        ...base,
+        "--set",
+        "probes.readinessPath=/healthz,service.type=LoadBalancer,service.loadBalancerClass=example.com/nlb,api.replicas=2",
+      ],
+      "readiness and LoadBalancer class overrides",
+    ),
+  ]);
+  for (const out of [defaulted, overridden]) {
+    const docs = manifests(out);
+    if (
+      seshiContainer(find(docs, "Deployment", RELEASE)).readinessProbe?.httpGet?.path !== "/healthz"
+    ) {
+      throw new Error("single API pod and explicit /healthz override must use /healthz");
+    }
+  }
+  if (
+    find(manifests(overridden), "Service", RELEASE).spec?.loadBalancerClass !== "example.com/nlb"
+  ) {
+    throw new Error("the Service lost its custom loadBalancerClass");
+  }
+  return [defaulted, overridden];
 }
 
 /** Exactly one pod runs the worker, the pods the Service selects serve the API, and an
@@ -751,6 +1133,12 @@ function checkScale(docs: Manifest[]): void {
   }
   if (podSpec(worker)?.topologySpreadConstraints !== undefined) {
     fail("the worker pod carries topologySpreadConstraints");
+  }
+  if (seshiContainer(server).readinessProbe?.httpGet?.path !== "/readyz") {
+    fail("autoscaled API pods must wait for the search index");
+  }
+  if (seshiContainer(worker).readinessProbe?.httpGet?.path !== "/healthz") {
+    fail("worker probes must use /healthz");
   }
   const memory = seshiContainer(worker).resources?.requests?.memory;
   if (memory !== "2Gi") fail(`the worker requests ${memory} memory, not worker.resources' 2Gi`);
@@ -846,10 +1234,22 @@ async function checkRenders(): Promise<string[]> {
 }
 
 /** NOTES.txt for each search setting: whether it warns that the index is on an emptyDir. */
-const NOTES: { name: string; args: string[]; warns: boolean }[] = [
+const NOTES: { name: string; args: string[]; warns: boolean; says?: string }[] = [
   { name: "config.search null", args: ["--set", "config.search=null"], warns: true },
   { name: "search turned off", args: ["--set", "config.search.enabled=false"], warns: false },
   { name: "the LanceDB index", args: ["--set", "config.search.backend=lance"], warns: false },
+  {
+    name: "split roles",
+    args: ["--set", "api.replicas=2"],
+    warns: true,
+    says: "API pods wait for the index",
+  },
+  {
+    name: "split roles with a legacy /healthz probe override",
+    args: ["--set", "api.replicas=2,probes.readiness.httpGet.path=/healthz"],
+    warns: true,
+    says: "can return 503 index_building",
+  },
 ];
 
 /** NOTES.txt as `helm install` prints it. Helm 3 runs no `install --dry-run` without a cluster,
@@ -875,6 +1275,9 @@ async function checkNotes(scratch: string): Promise<void> {
     if (text === undefined) throw new Error(`${what}: nothing rendered:\n${out}`);
     if (text.includes("on an emptyDir") !== notes.warns) {
       throw new Error(`${what}: ${notes.warns ? "no" : "a"} warning about the emptyDir index`);
+    }
+    if (notes.says !== undefined && !text.includes(notes.says)) {
+      throw new Error(`${what}: no "${notes.says}" in:\n${text}`);
     }
   });
 }
@@ -1173,11 +1576,25 @@ async function checkFingerprints(scratch: string): Promise<void> {
   }
 }
 
-async function kubeconform(rendered: string[]): Promise<boolean> {
-  if (Bun.which("kubeconform") === null) return false;
-  const result = await run(["kubeconform", "-strict", "-summary", "-"], rendered.join("\n---\n"));
+async function kubeconform(rendered: string[]): Promise<string> {
+  if (Bun.which("kubeconform") === null) return "skipped kubeconform: not on PATH";
+  const catalog =
+    "https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa";
+  const result = await run(
+    [
+      "kubeconform",
+      "-strict",
+      "-summary",
+      "-schema-location",
+      "default",
+      "-schema-location",
+      `${catalog}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json`,
+      "-",
+    ],
+    rendered.join("\n---\n"),
+  );
   if (result.code !== 0) throw new Error(`kubeconform:\n${result.stdout}${result.stderr}`);
-  return true;
+  return result.stdout.trim();
 }
 
 if (import.meta.main) {
@@ -1193,10 +1610,22 @@ if (import.meta.main) {
     const files = readdirSync(CI_VALUES)
       .filter((f) => f.endsWith("-values.yaml"))
       .sort();
-    const [valuesRendered, awkwardRendered, otherRendered] = await Promise.all([
+    const [
+      valuesRendered,
+      awkwardRendered,
+      otherRendered,
+      cloudRendered,
+      probeRendered,
+      versionRendered,
+      bindingRendered,
+    ] = await Promise.all([
       mapLimit(files, CONCURRENCY, (file) => checkValues(file, scratch)),
       checkAwkwardInputs(),
       checkRenders(),
+      checkCloudStaging(),
+      checkProbeAndServiceOverrides(),
+      checkImageVersions(),
+      checkBindingNames(),
       checkRefused(),
       checkNotes(scratch),
       checkFingerprints(scratch),
@@ -1209,10 +1638,18 @@ if (import.meta.main) {
     console.log(`ok release names ${AWKWARD_RELEASES.join(", ")}; $ in store.url`);
     console.log("ok a 0.2.0 release with --reuse-values; worker.* overrides");
     console.log(`ok NOTES.txt: ${NOTES.length} search settings`);
-    const rendered = [...valuesRendered, ...awkwardRendered, ...otherRendered];
-    console.log(
-      (await kubeconform(rendered)) ? "ok kubeconform" : "skipped kubeconform: not on PATH",
-    );
+    console.log("ok staged EKS install, API probe defaults and Service class overrides");
+    console.log("ok readiness and shutdown by image version; GKE binding names by identity");
+    const rendered = [
+      ...valuesRendered,
+      ...awkwardRendered,
+      ...otherRendered,
+      ...cloudRendered,
+      ...probeRendered,
+      ...versionRendered,
+      ...bindingRendered,
+    ];
+    console.log(await kubeconform(rendered));
   } catch (err) {
     console.error(`seshi-check: ${(err as Error).message}`);
     process.exitCode = 1;

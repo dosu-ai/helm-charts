@@ -5,12 +5,12 @@ metadata:
   name: {{ include "seshi.fullname" . | quote }}
   labels:
     {{- include "seshi.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
+  {{- with include "seshi.ingressAnnotations" . }}
   annotations:
-    {{- toYaml . | nindent 4 }}
+    {{- . | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .Values.ingress.className }}
+  {{- with coalesce .Values.ingress.className (ternary "alb" "" (eq (.Values.loadBalancer | default dict).preset "aws-alb")) }}
   ingressClassName: {{ . | quote }}
   {{- end }}
   {{- with .Values.ingress.tls }}

@@ -1,3 +1,4 @@
+{{- if not (include "seshi.provisionOnly" .) }}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -8,6 +9,9 @@ metadata:
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    {{- with omit (.Values.podAnnotations | default dict) "helm.sh/hook" "helm.sh/hook-delete-policy" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   restartPolicy: Never
   enableServiceLinks: false
@@ -33,7 +37,12 @@ spec:
   nodeSelector:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- with .Values.affinity }}
+  affinity:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with .Values.tolerations }}
   tolerations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+{{- end }}

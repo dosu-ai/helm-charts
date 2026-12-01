@@ -1,0 +1,25 @@
+store:
+  url: gs://example-seshi-sessions/production
+  endpoint: https://storage.googleapis.com
+cloud:
+  gcp:
+    enabled: true
+    projectId: example-seshi
+    projectNumber: "123456789012"
+    location: US
+config:
+  search:
+    backend: lance
+    lance:
+      optimize_commits: 32
+persistence:
+  enabled: true
+loadBalancer:
+  preset: gke-ingress
+ingress:
+  enabled: true
+  hosts:
+    - host: seshi.example.com
+      paths:
+        - path: /
+          pathType: Prefix

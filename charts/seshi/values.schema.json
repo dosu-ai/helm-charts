@@ -96,6 +96,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "runOnUpgrade": {"type": "boolean"},
         "enabled": { "type": "boolean" },
         "secretName": {
           "type": "string",
@@ -170,6 +171,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "loadBalancerClass": {"type": "string"},
         "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "annotations": { "$ref": "#/definitions/stringMap" }
@@ -225,6 +227,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "egress": {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "object"}}]},
         "enabled": { "type": "boolean" },
         "ingressFrom": { "$ref": "#/definitions/list" }
       }
@@ -239,6 +242,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "readinessPath": {"type": "string", "pattern": "^$|^/[^\\s]*$"},
         "startup": { "type": "object" },
         "liveness": { "type": "object" },
         "readiness": { "type": "object" }
@@ -271,6 +275,68 @@
     "tolerations": { "$ref": "#/definitions/list" },
     "affinity": { "type": "object" },
     "topologySpreadConstraints": { "type": "array", "items": { "type": "object" } },
-    "priorityClassName": { "type": "string" }
+    "priorityClassName": { "type": "string" },
+    "cloud": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "aws": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "provisionOnly": {"type": "boolean"},
+            "clusterName": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"},
+            "accountId": {"type": "string", "pattern": "^$|^[0-9]{12}$"},
+            "partition": {"type": "string", "enum": ["aws", "aws-us-gov"]},
+            "deletionPolicy": {"type": "string", "enum": ["retain", "delete"]},
+            "versioning": {"type": "boolean"},
+            "kmsKeyArn": {
+              "type": "string",
+              "pattern": "^$|^arn:aws(-[a-z-]+)?:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$"
+            },
+            "tags": {"$ref": "#/definitions/stringMap"},
+            "lifecycleRules": {"type": "array", "items": {"type": "object"}}
+          }
+        },
+        "gcp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "projectId": {"type": "string", "pattern": "^$|^[a-z][a-z0-9-]{4,28}[a-z0-9]$"},
+            "projectNumber": {"type": "string", "pattern": "^$|^[0-9]+$"},
+            "location": {"type": "string", "pattern": "^$|^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$"},
+            "identity": {"type": "string", "enum": ["direct", "serviceAccount"]},
+            "deletionPolicy": {"type": "string", "enum": ["abandon", "none"]},
+            "versioning": {"type": "boolean"}
+          }
+        }
+      }
+    },
+    "loadBalancer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {"type": "string", "enum": ["", "aws-nlb", "aws-alb", "gke-ingress", "gke-gateway"]},
+        "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 4000},
+        "connectionDrainingSeconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+        "awsAlb": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"certificateArn": {"type": "string"}}
+        },
+        "gkeGateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string"},
+            "namespace": {"type": "string"},
+            "sectionName": {"type": "string"},
+            "hostnames": {"type": "array", "items": {"type": "string", "minLength": 1}}
+          }
+        }
+      }
+    }
   }
 }

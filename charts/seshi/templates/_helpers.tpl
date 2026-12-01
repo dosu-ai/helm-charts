@@ -116,14 +116,43 @@ app.kubernetes.io/component: server
 {{- if include "seshi.folderStore" . }}
 {{- fail "api.replicas / api.autoscaling: a folder store lives on one pod's claim; several API pods need a bucket" }}
 {{- end }}
-{{- if .Values.persistence.enabled }}
+{{- if include "seshi.useDataClaim" . }}
 {{- fail "api.replicas above 1 or api.autoscaling.enabled with persistence.enabled: one claim cannot serve several API pods, so each keeps /data on an emptyDir" }}
 {{- end }}
+{{- end }}
+{{- /* Settings the chart's own checks read. A SESHI_* variable would change them after the
+checks ran, so they come from the values alone. */}}
+{{- $reserved := dict "SESHI_SEARCH__BACKEND" "config.search.backend" "SESHI_SEARCH__LANCE__URI" "config.search.lance.uri" "SESHI_SEARCH__LANCE__ENDPOINT" "config.search.lance.endpoint" "SESHI_STORE__ENDPOINT" "store.endpoint" "SESHI_SERVER__SHUTDOWN_GRACE" "config.server.shutdown_grace" }}
+{{- $cloud := .Values.cloud | default dict }}
+{{- if ($cloud.aws | default dict).enabled }}
+{{- $_ := set $reserved "S3_ENDPOINT" "store.endpoint (managed AWS uses the AWS endpoint and Pod Identity)" }}
+{{- end }}
+{{- if ($cloud.gcp | default dict).enabled }}
+{{- $_ := set $reserved "STORAGE_EMULATOR_HOST" "store.endpoint (managed GCP uses Cloud Storage and Workload Identity)" }}
+{{- end }}
+{{- range .Values.extraEnv }}
+{{- $value := get $reserved (upper (toString .name)) }}
+{{- if $value }}
+{{- fail (printf "extraEnv: %s would change %s after the chart checked it; set %s in the values instead" .name $value $value) }}
+{{- end }}
+{{- end }}
+{{- $tag := include "seshi.imageTag" . }}
+{{- if include "seshi.imageBefore037" . }}
+{{- if eq (include "seshi.finalReadinessPath" (dict "root" . "server" true)) "/readyz" }}
+{{- fail (printf "the API pods' readiness probe checks /readyz, which seshi serves from 0.37.0, but image.tag is %s: set probes.readinessPath=/healthz, or run seshi 0.37.0 or later" $tag) }}
+{{- end }}
+{{- if hasKey $server "shutdown_grace" }}
+{{- fail (printf "config.server.shutdown_grace is a seshi 0.37.0 setting, but image.tag is %s: remove it, or run seshi 0.37.0 or later" $tag) }}
+{{- end }}
+{{- end }}
 {{- $grace := int (include "seshi.terminationGracePeriodSeconds" .) }}
-{{- if gt (add (int .Values.api.drainSeconds) 5) $grace }}
-{{- fail (printf "api.drainSeconds (%d) must leave at least 5 seconds before terminationGracePeriodSeconds (%d)" (int .Values.api.drainSeconds) $grace) }}
+{{- $drain := int .Values.api.drainSeconds }}
+{{- $shutdown := int (include "seshi.shutdownGraceMillis" .) }}
+{{- $need := add (mul $drain 1000) (max 5000 $shutdown) 10000 }}
+{{- if lt (mul $grace 1000) $need }}
+{{- fail (printf "terminationGracePeriodSeconds is %d: it must be at least %d, the sum of api.drainSeconds, the larger of config.server.shutdown_grace and 5s, and 10s for cleanup" $grace (div (add $need 999) 1000)) }}
 {{- end }}
-{{- end }}
+{{- include "seshi.validateCloud" . }}
 {{- $hpa := .Values.api.autoscaling | default dict }}
 {{- if $hpa.enabled }}
 {{- range $key := list "minReplicas" "maxReplicas" }}
@@ -181,16 +210,25 @@ the HPA cannot calculate utilization. */}}
 {{- end }}
 {{- $c := .Values.store.credentials }}
 {{- $scheme := include "seshi.storeScheme" . }}
-{{- /* LanceDB reaches only Google's own Cloud Storage, so a shared index for a gs:// store on
-another endpoint needs a location of its own. seshi's config check does not catch it. */}}
-{{- $search := (.Values.config | default dict).search | default dict }}
-{{- if and (eq $scheme "gs") (eq (toString $search.backend) "lance") (not ($search.lance | default dict).uri) }}
+{{- $search := get $config "search" | default dict }}
+{{- if eq (toString $search.backend) "lance" }}
+{{- $lance := $search.lance | default dict }}
+{{- $uri := $lance.uri | default $url }}
+{{- if and (include "seshi.splitRoles" .) (include "seshi.localLance" .) }}
+{{- fail "config.search.lance.uri: several API pods need a shared index in object storage" }}
+{{- end }}
+{{- if hasPrefix "gs://" $uri }}
+{{- $endpoint := $lance.endpoint | default "" }}
+{{- if and (not $endpoint) (eq $scheme "gs") (eq (include "seshi.bucket" $uri) (include "seshi.bucket" $url)) }}
+{{- $endpoint = .Values.store.endpoint }}
+{{- end }}
 {{- $emulator := false }}
 {{- range .Values.extraEnv }}
 {{- if eq .name "STORAGE_EMULATOR_HOST" }}{{ $emulator = true }}{{ end }}
 {{- end }}
-{{- if or .Values.store.endpoint $emulator }}
+{{- if or (and $endpoint (not (regexMatch "^https://storage[.]googleapis[.]com/?$" $endpoint))) (and (not $endpoint) $emulator) }}
 {{- fail "config.search.backend lance: LanceDB cannot reach a gs:// store on another endpoint (store.endpoint or STORAGE_EMULATOR_HOST); set config.search.lance.uri to another bucket or a folder" }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if and $c.accessKeyId (not $c.existingSecret) (has $scheme (list "az" "gs")) }}
@@ -210,6 +248,9 @@ another endpoint needs a location of its own. seshi's config check does not catc
 {{- end }}
 {{- if and $c.accessKeyId (not $c.existingSecret) $c.keys.sessionToken }}
 {{- fail "store.credentials.keys.sessionToken names a key in your own Secret: with temporary credentials, use store.credentials.existingSecret" }}
+{{- end }}
+{{- if and .Values.service.loadBalancerClass (ne .Values.service.type "LoadBalancer") (not ((.Values.loadBalancer | default dict).preset | eq "aws-nlb")) }}
+{{- fail "service.loadBalancerClass requires service.type=LoadBalancer" }}
 {{- end }}
 {{- $podLabels := .Values.podLabels | default dict }}
 {{- range $label := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
@@ -308,6 +349,17 @@ and the chart's packs set by the chart. */}}
 - name: GOOGLE_APPLICATION_CREDENTIALS
   value: {{ include "seshi.gcsKeyDir" . }}/key.json
 {{- end }}
+{{- $aws := (.Values.cloud | default dict).aws | default dict }}
+{{- if $aws.enabled }}
+{{- $metadataDisabled := false }}
+{{- range .Values.extraEnv }}
+{{- if eq .name "AWS_EC2_METADATA_DISABLED" }}{{ $metadataDisabled = true }}{{ end }}
+{{- end }}
+{{- if not $metadataDisabled }}
+- name: AWS_EC2_METADATA_DISABLED
+  value: "true"
+{{- end }}
+{{- end }}
 {{- with .Values.extraEnv }}
 {{ toYaml . }}
 {{- end }}
@@ -378,4 +430,81 @@ release upgraded from chart 0.2.0 with --reuse-values. */}}
 {{/* A value as one single-quoted shell word: 'team'\''s' for team's. */}}
 {{- define "seshi.shellQuote" -}}
 {{- printf "'%s'" (replace "'" "'\\''" .) }}
+{{- end }}
+
+{{/* Seshi accepts integer milliseconds or a duration string in server.shutdown_grace. */}}
+{{- define "seshi.shutdownGraceMillis" -}}
+{{- $server := (.Values.config | default dict).server | default dict }}
+{{- $ms := 5000 }}
+{{- if hasKey $server "shutdown_grace" }}
+{{- $value := get $server "shutdown_grace" }}
+{{- $text := toString $value }}
+{{- if not (or (and (kindIs "string" $value) (regexMatch `^[0-9]+(ms|s|m|h|d|w)$` $text)) (and (not (kindIs "string" $value)) (regexMatch `^[0-9]+$` $text))) }}
+{{- fail "config.server.shutdown_grace must be integer milliseconds or a duration such as 30s" }}
+{{- end }}
+{{- $unit := regexFind `[a-z]+$` $text | default "ms" }}
+{{- $digits := regexReplaceAll `^0+` (trimSuffix $unit $text) "" }}
+{{- if gt (len $digits) 6 }}
+{{- fail "config.server.shutdown_grace must be above 0 and at most 10m" }}
+{{- end }}
+{{- $ms = mul (atoi $digits) (index (dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000) $unit) }}
+{{- if or (le $ms 0) (gt $ms 600000) }}
+{{- fail "config.server.shutdown_grace must be above 0 and at most 10m" }}
+{{- end }}
+{{- end }}
+{{- $ms }}
+{{- end }}
+
+{{/* The image's tag: image.tag, or the chart's appVersion when it is empty. */}}
+{{- define "seshi.imageTag" -}}
+{{- toString (default .Chart.AppVersion .Values.image.tag) }}
+{{- end }}
+
+{{/* "true" when the image is a seshi release before 0.37.0, which has no /readyz and no
+server.shutdown_grace. An explicit image.tag that is a valid SemVer version is judged, even
+with a digest. A digest with no tag, or a tag that is not a valid version, cannot be judged, so
+it counts as current. */}}
+{{- define "seshi.imageBefore037" -}}
+{{- $tag := include "seshi.imageTag" . }}
+{{- $semver := `^v?(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)([.](0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?([+][0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$` }}
+{{- if and (or (not .Values.image.digest) .Values.image.tag) (regexMatch $semver $tag) (semverCompare "<0.37.0-0" $tag) }}true{{ end }}
+{{- end }}
+
+{{/* The readiness path before probes.readiness is merged over it. Takes (dict "root" $
+"server" bool). Split API pods wait on /readyz when the image serves it. */}}
+{{- define "seshi.readinessPath" -}}
+{{- if and .server .root.Values.probes.readinessPath -}}
+{{- .root.Values.probes.readinessPath -}}
+{{- else if and .server (include "seshi.splitRoles" .root) (not (include "seshi.imageBefore037" .root)) -}}
+/readyz
+{{- else -}}
+/healthz
+{{- end -}}
+{{- end }}
+
+{{/* The readiness probe as the pod gets it: the chart's, with probes.readiness merged over it.
+Takes (dict "root" $ "server" bool). */}}
+{{- define "seshi.readinessProbe" -}}
+{{- $default := dict "httpGet" (dict "path" (include "seshi.readinessPath" .) "port" "http") "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 3 }}
+{{- toYaml (mergeOverwrite $default (deepCopy (.root.Values.probes.readiness | default dict))) }}
+{{- end }}
+
+{{/* The path the final readiness probe checks, after a legacy probes.readiness.httpGet.path. */}}
+{{- define "seshi.finalReadinessPath" -}}
+{{- (fromYaml (include "seshi.readinessProbe" .)).httpGet | default dict | dig "path" "" }}
+{{- end }}
+
+{{- define "seshi.localLance" -}}
+{{- $search := (.Values.config | default dict).search | default dict }}
+{{- $uri := ($search.lance | default dict).uri | default .Values.store.url }}
+{{- if and (eq (toString $search.backend) "lance") (or (hasPrefix "/" $uri) (hasPrefix "file:" $uri)) }}true{{ end }}
+{{- end }}
+
+{{- define "seshi.useDataClaim" -}}
+{{- $search := (.Values.config | default dict).search | default dict }}
+{{- if and .Values.persistence.enabled (or (ne (toString $search.backend) "lance") (include "seshi.folderStore" .) (include "seshi.localLance" .)) }}true{{ end }}
+{{- end }}
+
+{{- define "seshi.bucket" -}}
+{{- regexReplaceAll `^[a-z0-9]+://([^/]+).*$` . "${1}" }}
 {{- end }}

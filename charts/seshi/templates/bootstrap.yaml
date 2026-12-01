@@ -1,4 +1,5 @@
-{{- if and .Values.bootstrap.enabled (not (include "seshi.folderStore" .)) }}
+{{- if and .Values.bootstrap.enabled (not (include "seshi.folderStore" .)) (not (include "seshi.provisionOnly" .)) }}
+{{- $hook := ternary "post-install,post-upgrade" "post-install" (eq .Values.bootstrap.runOnUpgrade true) }}
 {{- $name := include "seshi.bootstrapStatusName" . }}
 {{- $secret := include "seshi.bootstrapSecretName" . }}
 {{- /* The Job runs as the server's service account when the chart made it, so workload identity
@@ -29,7 +30,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: post-install
+    helm.sh/hook: {{ $hook }}
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 automountServiceAccountToken: false
@@ -45,7 +46,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: post-install
+    helm.sh/hook: {{ $hook }}
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 rules:
@@ -73,7 +74,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: post-install
+    helm.sh/hook: {{ $hook }}
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 roleRef:
@@ -93,7 +94,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: post-install
+    helm.sh/hook: {{ $hook }}
     helm.sh/hook-weight: "0"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
@@ -101,6 +102,10 @@ spec:
   ttlSecondsAfterFinished: 3600
   template:
     metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       labels:
         {{- include "seshi.releaseLabels" . | nindent 8 }}
         app.kubernetes.io/component: bootstrap
@@ -301,6 +306,10 @@ spec:
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}

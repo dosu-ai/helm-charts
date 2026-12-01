@@ -69,12 +69,14 @@ passes through and seshi checks when it starts. The ones most installs set:
 | `bootstrap.*` | The first admin token ([below](#first-tokens)) |
 | `persistence.enabled` | `/data` on a PersistentVolumeClaim instead of an emptyDir ([below](#storage)) |
 | `api.replicas` | Several API pods and one worker pod, in place of one pod with both roles ([below](#several-api-pods)) |
-| `api.drainSeconds`, `api.minReadySeconds`, `terminationGracePeriodSeconds` | Graceful shutdown drain and rollout pacing for multi-pod API servers |
+| `api.drainSeconds`, `config.server.shutdown_grace`, `terminationGracePeriodSeconds` | Endpoint removal delay, in-flight request budget, and pod termination budget |
 | `api.autoscaling.*` | A HorizontalPodAutoscaler for the API pods, which splits the roles ([below](#autoscaling)) |
 | `worker.*` | `resources`, `nodeSelector`, `tolerations` and `affinity` for the worker pod; null takes the top-level value |
 | `podDisruptionBudget.*`, `topologySpreadConstraints` | Disruption budget and node/zone spread for multi-replica API pods |
 | `emptyDir.*` | Optional `sizeLimit` for `/data` (`dataSizeLimit`) and `/tmp` (`tmpSizeLimit`) |
-| `ingress.*`, `networkPolicy.*`, `resources`, `probes` | The usual Kubernetes settings |
+| `ingress.*`, `networkPolicy.*`, `resources`, `probes.*` | Kubernetes ingress, network rules, resource requests and probe overrides |
+| `cloud.aws.*`, `cloud.gcp.*` | Optional bucket and workload identity resources ([below](#chart-managed-cloud-storage)) |
+| `loadBalancer.*`, `service.loadBalancerClass` | Optional [cloud load balancer presets](#cloud-load-balancers) and Service controller class |
 
 The chart writes `seshi.toml` into a ConfigMap mounted at `/etc/seshi`, and sets
 `SESHI_CONFIG=/etc/seshi/seshi.toml`, so `kubectl exec … seshi <command>` finds the config
@@ -84,9 +86,23 @@ says otherwise, `search.path` (`/data/search/index.sqlite`). It refuses `config.
 `config.server.roles`, and starts seshi with `--listen :7200`, `--roles` (`api,worker`, or
 per pod with `api.replicas`) and `--set store.url=…`, which win over any `SESHI_*` variable.
 
-The probes ask `/healthz`. Liveness and readiness wait 5 seconds for an answer, and liveness
-restarts the container after six misses in a row. seshi answers `/healthz` from the loop that also normalizes uploads,
-so a pod busy with large uploads answers late. `probes.*` changes the timings.
+Startup and liveness check `/healthz`. Liveness and readiness give seshi 5 seconds per request
+because uploads and indexing can delay the response. Liveness restarts the container after six
+consecutive misses.
+
+With more than one API replica or HPA enabled, API readiness uses `/readyz`. Kubernetes
+holds the pod out of the Service while its search index catches up. For a single API pod,
+readiness uses `/healthz` so uploads and reads stay available during the build. Set
+`probes.readinessPath` to choose a different path. The existing `probes.readiness.httpGet.path`
+override takes precedence, and NOTES.txt reports the path the pods end up with.
+
+seshi serves `/readyz` and reads `server.shutdown_grace` from 0.37.0. When `image.tag` pins an
+older release, split API pods check `/healthz` instead, the chart leaves out the
+`server.shutdown_grace` flag, and it refuses a `/readyz` you set yourself. The chart judges an
+explicit `image.tag` that is a valid version even when you also set `image.digest`. A digest with
+no tag, or a tag that is not a valid version, counts as 0.37.0 or later. An older release fails
+to start with that flag, so when you pin an older release by digest, also set `image.tag` to its
+version.
 
 ### Secrets
 
@@ -108,6 +124,15 @@ A variable whose name starts with `SESHI_` must be a real setting (`SESHI_AUTH__
 because seshi refuses to start on one it does not know. For the same reason the chart turns
 Kubernetes' service links off (`enableServiceLinks: false`). Otherwise a Service named `seshi`
 in the namespace would give the pod `SESHI_SERVICE_HOST`, and seshi would not start.
+
+The chart checks some settings against each other before it renders: the search backend and
+the LanceDB index's location against the number of API pods, the store's endpoint against the
+cloud options, and the shutdown budget against `terminationGracePeriodSeconds`. It refuses
+`SESHI_SEARCH__BACKEND`, `SESHI_SEARCH__LANCE__URI`, `SESHI_SEARCH__LANCE__ENDPOINT`,
+`SESHI_STORE__ENDPOINT` and `SESHI_SERVER__SHUTDOWN_GRACE` in `extraEnv`, because they would
+change those settings after the check. Set `config.search.*`, `store.endpoint` and
+`config.server.shutdown_grace` instead. The chart cannot read a Secret or ConfigMap named in
+`envFrom`, so keep these variables out of it too.
 
 ## First tokens
 
@@ -146,8 +171,10 @@ failure, or the Job giving up after its retries) loses them with it; the next ru
   `seshi.dosu.ai/bootstrap: admin-token-lost`, and the Job refuses it on every later install.
   The log then gives `seshi admin init --force` and the `kubectl annotate` command that clears
   the note, after which the Secret counts as this store's.
-- **Not on upgrade.** The Job runs on `helm install` only. Turning `bootstrap.enabled` on later
-  does nothing; run `seshi admin init` in the server pod instead.
+- **Not on upgrade, by default.** The Job runs after `helm install`. With
+  `bootstrap.runOnUpgrade=true` it also runs after each `helm upgrade` that sets it, which is
+  how the staged EKS install makes its tokens. Without it, turning `bootstrap.enabled` on later
+  does nothing, so run `seshi admin init` in the server pod instead.
 - **Not for a folder store.** The server pod holds the claim, so make the tokens there.
 
 The Job runs as the ServiceAccount the chart makes for the server (`serviceAccount.create`, the
@@ -172,9 +199,36 @@ kubectl -n seshi delete role,rolebinding,serviceaccount \
   -l app.kubernetes.io/instance=seshi,app.kubernetes.io/component=bootstrap
 ```
 
-Under an egress NetworkPolicy, the Job must reach the Kubernetes API as well as the bucket. The Secret and the ConfigMap are not part of the release: they outlive
-`helm uninstall`, like the store's admin they belong to. seshi never reads the Secret: copy the
-tokens to a password manager and delete it when you like.
+The Secret and the ConfigMap are not part of the release: they outlive `helm uninstall`, like
+the store's admin they belong to. seshi never reads the Secret: copy the tokens to a password
+manager and delete it when you like.
+
+`networkPolicy.egress` applies to the server and worker pods, not to the Job. When a policy of
+your own denies egress across the namespace, add one for the Job's pods
+(`app.kubernetes.io/component: bootstrap`) that allows DNS, the bucket, the workload identity
+endpoint and the Kubernetes API server. Read the API server's addresses with
+`kubectl get endpoints kubernetes -n default`. Most network plugins match the endpoint's address
+and port, not the `kubernetes` Service's.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: seshi-bootstrap
+  namespace: seshi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: seshi
+      app.kubernetes.io/component: bootstrap
+  policyTypes: [Egress]
+  egress:
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    # The Kubernetes API server, from `kubectl get endpoints kubernetes -n default`.
+    - to: [{ ipBlock: { cidr: 10.0.0.10/32 } }]
+      ports: [{ port: 443, protocol: TCP }]
+    # Add the rules from networkPolicy.egress for the bucket and workload identity.
+```
 
 `bootstrap.enabled: false` skips all of it. Then run `seshi admin init` yourself:
 
@@ -195,12 +249,12 @@ scheme. Without a Secret, a store on AWS, Azure or Google Cloud uses the pod's i
 
 | `store.url` | From `existingSecret` (`store.credentials.keys` names the keys) | Without a Secret |
 |---|---|---|
-| `s3://`, `r2://` | `access-key-id` and `secret-access-key` as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; `keys.sessionToken` adds `AWS_SESSION_TOKEN` | `s3://` on AWS's own endpoints: EKS Pod Identity, with an association between the role and the release's ServiceAccount, and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on the prefix and `s3:ListBucket` on the bucket. Not IAM roles for service accounts: seshi (as of 0.36.1) refuses to start on `AWS_WEB_IDENTITY_TOKEN_FILE` without keys. `r2://` and other endpoints need keys |
+| `s3://`, `r2://` | `access-key-id` and `secret-access-key`. Set `keys.sessionToken` for temporary keys | For S3 on AWS, use EKS Pod Identity with object access on the prefix and list access on the bucket. seshi 0.37.0 supports EKS Pod Identity or keys on EKS. R2 and other endpoints need keys |
 | `az://` with `store.accountName` | `account-key` as `AZURE_STORAGE_KEY`, else `sas-token` as `AZURE_STORAGE_SAS_TOKEN`: whichever the Secret has | AKS workload identity: `azure.workload.identity/client-id` on the ServiceAccount, `azure.workload.identity/use: "true"` in `podLabels`, and **Storage Blob Data Contributor** on the container |
-| `gs://` | `service-account-key.json` mounted as the file `GOOGLE_APPLICATION_CREDENTIALS` names | GKE Workload Identity: `iam.gke.io/gcp-service-account` on the ServiceAccount, with **Storage Object User** on the bucket |
+| `gs://` | `service-account-key.json` mounted at `GOOGLE_APPLICATION_CREDENTIALS` | Workload Identity Federation for GKE. Grant `roles/storage.objectUser` on the bucket to the Kubernetes identity or to its linked IAM service account |
 
-The container (Azure) or bucket must exist; seshi does not create it. `store.credentials.accessKeyId`
-and `secretAccessKey` make the Secret for you, for `s3://` and `r2://` only.
+Supply an existing container or bucket, or let the chart provision one on EKS or GKE.
+`store.credentials.accessKeyId` and `secretAccessKey` create a Secret for S3 and R2.
 
 The association names the ServiceAccount the pods run as: `serviceAccount.name`, or the release's
 full name when that is empty (`seshi` for the install above). When the bucket is encrypted with a
@@ -236,11 +290,170 @@ serviceAccount:
     iam.gke.io/gcp-service-account: seshi@acme.iam.gserviceaccount.com
 ```
 
+## Chart-managed cloud storage
+
+Bucket and identity provisioning is off by default. Install the cloud controllers and grant
+their controller identities permission to reconcile the resources before using these options.
+The Helm release owns the custom resources. `store.url` supplies the bucket name and seshi's
+object prefix, and the chart creates a dedicated Kubernetes ServiceAccount for seshi and
+bootstrap. Leave `store.credentials` empty and keep static cloud credentials out of
+`extraEnv` and `envFrom`.
+
+Both providers enable bucket versioning and keep the bucket on uninstall by default. Old
+object versions can contain data that seshi has deleted or redacted. Set versioning and any
+noncurrent version expiration to match your retention requirements. Use a dedicated bucket,
+or check the settings on an existing bucket before letting a controller manage it.
+
+### EKS with ACK
+
+Install the [ACK S3, IAM and EKS controllers](https://docs.aws.amazon.com/eks/latest/userguide/ack.html)
+and enable the [EKS Pod Identity Agent](https://docs.aws.amazon.com/eks/latest/userguide/pod-id-how-it-works.html).
+The bucket and cluster use the same `store.region` in the same AWS account. The managed role
+trusts the named EKS cluster, namespace and ServiceAccount. Its S3 policy grants object and
+list access in the prefix from `store.url`. Omit the prefix only for a dedicated bucket.
+
+Save these values as `eks.yaml`:
+
+```yaml
+store:
+  url: s3://example-seshi-sessions/production
+  region: us-west-2
+cloud:
+  aws:
+    enabled: true
+    clusterName: example-eks
+    accountId: "123456789012"
+```
+
+First create the resources with seshi pods and bootstrap paused:
+
+```sh
+chart=oci://ghcr.io/dosu-ai/charts/seshi
+helm install seshi "$chart" -n seshi --create-namespace -f eks.yaml \
+  --set cloud.aws.provisionOnly=true
+for resource in buckets.s3.services.k8s.aws roles.iam.services.k8s.aws \
+  podidentityassociations.eks.services.k8s.aws; do
+  kubectl -n seshi wait --for=condition=ACK.ResourceSynced=True \
+    "$resource/seshi" --timeout=5m || exit
+done
+```
+
+`ACK.ResourceSynced=True` means AWS accepted the association. EKS may still create pods
+without its credentials for a while. Before the next step, create a throwaway pod as the seshi
+ServiceAccount until EKS adds `AWS_CONTAINER_CREDENTIALS_FULL_URI` to its spec:
+
+```sh
+cat > pod-identity-check.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: seshi-pod-identity-check
+spec:
+  serviceAccountName: seshi
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 999
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: check
+      image: ghcr.io/dosu-ai/seshi:0.37.0
+      args: [--version]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+EOF
+until
+  kubectl -n seshi delete pod seshi-pod-identity-check --ignore-not-found --wait
+  kubectl -n seshi create -f pod-identity-check.yaml >/dev/null &&
+    kubectl -n seshi get pod seshi-pod-identity-check \
+      -o jsonpath='{.spec.containers[0].env[*].name}' | grep -qw AWS_CONTAINER_CREDENTIALS_FULL_URI
+do sleep 15; done
+kubectl -n seshi delete pod seshi-pod-identity-check
+```
+
+Then start seshi and bootstrap the first tokens in the same release:
+
+```sh
+helm upgrade seshi "$chart" -n seshi -f eks.yaml --wait --timeout 10m \
+  --set bootstrap.runOnUpgrade=true
+```
+
+For later upgrades, use the same values file without `bootstrap.runOnUpgrade` and without
+`--reuse-values`. Use the provision-only setting for a fresh release. It removes the seshi
+Deployments if you turn it on for a running release.
+
+EKS adds credential environment variables and mounts when it admits a pod. If the association
+is still propagating when a pod starts, a container restart in that pod cannot add the
+missing settings. After the association has propagated, replace the affected Deployment pods
+with `kubectl rollout restart` and rerun the Helm upgrade with `bootstrap.runOnUpgrade=true`
+if the bootstrap Job missed the association. The bootstrap reach step retries store access
+once the pod has credentials. The chart sets `AWS_EC2_METADATA_DISABLED=true` for the managed
+AWS store so seshi does not fall back to the node role.
+
+The chart refuses three things in this mode:
+
+- **A bucket name with a dot.** seshi reaches S3 over virtual-hosted HTTPS
+  (`https://<bucket>.s3.<region>.amazonaws.com`), and AWS's wildcard certificate does not cover
+  a dotted name.
+- **The IRSA annotation** `eks.amazonaws.com/role-arn` on the ServiceAccount. A release that
+  used IRSA before may still carry it, and seshi 0.37.0 does not start with both.
+- **A LanceDB index outside the bucket.** The role reaches the store's prefix in one bucket.
+  With `config.search.backend: lance`, the default index is under that prefix. A
+  `config.search.lance.uri` elsewhere in the same bucket, such as `s3://<bucket>/search-index`,
+  adds that prefix to the role. An index in another bucket needs its own keys in
+  `config.search.lance.credentials`.
+
+ACK creates or adopts the bucket and applies encryption, public access blocking and
+versioning. Set `cloud.aws.kmsKeyArn` to use a customer-managed key and grant the workload role
+access in the key policy. Without a key the bucket uses SSE-S3. Set `cloud.aws.tags` for bucket
+tags or pass [ACK Bucket lifecycle rules](https://github.com/aws-controllers-k8s/s3-controller/blob/main/config/crd/bases/s3.services.k8s.aws_buckets.yaml)
+in `cloud.aws.lifecycleRules`. Run ACK with permission to reconcile these settings.
+
+### GKE with Config Connector
+
+Enable [Workload Identity Federation for GKE](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity)
+on the cluster and its node pools, and install
+[Config Connector](https://docs.cloud.google.com/config-connector/docs/overview).
+Use a project where Config Connector can manage buckets and their IAM bindings. The chart
+uses this project's workload identity pool for the pods and creates the bucket in the same
+project.
+
+```yaml
+store:
+  url: gs://example-seshi-sessions/production
+cloud:
+  gcp:
+    enabled: true
+    projectId: example-seshi
+    projectNumber: "123456789012"
+    location: US
+```
+
+Install normally with these values and allow time for the bucket and IAM to reconcile. The
+chart grants `roles/storage.objectUser` on the bucket to the release's Kubernetes identity.
+If your setup needs a linked Google IAM service account, set
+`cloud.gcp.identity: serviceAccount`. The chart creates the IAM service account, grants the
+Kubernetes ServiceAccount `roles/iam.workloadIdentityUser` on it, and adds the
+`iam.gke.io/gcp-service-account` annotation. You can omit `projectNumber` in this mode.
+Workloads in another GKE cluster in the same project with the same namespace and Kubernetes ServiceAccount
+name share the identity. Use distinct namespaces or account names across trust boundaries.
+
+The bucket's IAM binding names the bucket by its Cloud Storage name, so `helm uninstall` removes
+the grant even when Helm deletes the StorageBucket object first and the bucket stays. On
+install, the binding reports an error until the bucket exists, then applies. Config Connector
+does not allow changes to a binding's spec, so each binding's name carries a hash of its
+bucket, role and member. A new `serviceAccount.name`, `identity` or bucket creates new bindings,
+and Helm deletes the old ones.
+
 ## Storage
 
 Sessions live in the bucket. `/data` holds the SQLite search index, and the sessions themselves
-only for a folder store (`file:///data/…`). With `config.search.backend: lance` the index is in
-the bucket instead ([below](#a-shared-search-index)), and `/data` holds no index.
+only for a folder store such as `file:///data/store`. With `config.search.backend: lance`,
+the index goes in the store's bucket by default. The chart skips the claim when both
+the store and the index are remote, even if `persistence.enabled` is true.
 
 - `persistence.enabled: false` (the default) puts `/data` on an emptyDir. Each new pod rebuilds
   the SQLite index from the bucket's change feed. Until it has caught up, `GET /v1/search` and
@@ -257,6 +470,52 @@ the chart refuses anything else. The chart passes `store.url` to seshi as a flag
 
 The chart keeps the claim when the release is uninstalled or persistence is turned off
 (`helm.sh/resource-policy: keep`). Delete it by hand when you mean to.
+
+### Block storage on EKS and GKE
+
+Have a cluster operator create the StorageClass and set `persistence.storageClass` to its
+name. StorageClasses apply across namespaces. Keeping them outside the release lets operators
+share and update storage policy without tying it to an application's lifecycle. Use
+`persistence.accessModes: [ReadWriteOnce]` for the single-pod claim.
+
+For EKS with the [EBS CSI driver](https://docs.aws.amazon.com/eks/latest/userguide/ebs-csi.html):
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: seshi-ebs
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  encrypted: "true"
+  # kmsKeyId: arn:aws:kms:us-west-2:123456789012:key/…
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Retain
+```
+
+For GKE with the [Persistent Disk CSI driver](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/persistent-volumes/gce-pd-csi-driver):
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: seshi-pd
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: pd-balanced
+  # disk-encryption-kms-key: projects/PROJECT/locations/REGION/keyRings/RING/cryptoKeys/KEY
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Retain
+```
+
+GKE nodes that support Hyperdisk can use `hyperdisk-balanced`. Keep `Retain` for a file store,
+because its volume holds the sessions. Each SQLite API pod has its own WAL database.
+EFS and Filestore use NFS, where SQLite's locking and shared memory assumptions do not hold.
+Use block storage or `emptyDir` for SQLite. To share an index between pods, use LanceDB in
+object storage. [SQLite WAL documentation](https://sqlite.org/wal.html).
 
 ## Drop-ins and rule packs
 
@@ -314,17 +573,33 @@ checkpoints and deduplication tolerate a second worker for that long.
 `api.replicas` above 1 (or `api.autoscaling.enabled: true`) splits the roles ([server.md](https://github.com/dosu-ai/seshi/blob/main/docs/server.md#roles-and-background-work)):
 
 - **API pods.** `deploy/<fullname>` runs `--roles api` behind the Service and upgrades one pod at
-  a time (`RollingUpdate`, `maxUnavailable: 0`). They share nothing but the bucket. A stopping
-  API pod keeps serving for `api.drainSeconds` (5) before seshi gets SIGTERM, and seshi (as of 0.36.1)
-  stops within 5 seconds of SIGTERM. A request has those two windows to finish, so for long
-  uploads raise `api.drainSeconds`, and `terminationGracePeriodSeconds` (30) with it: the chart
-  wants the grace period at least 5 seconds longer than the drain. Raising the grace period
-  alone buys nothing.
+  a time (`RollingUpdate`, `maxUnavailable: 0`). They share the bucket and may share a
+  LanceDB index there.
 - **One worker pod.** `deploy/<fullname>-worker` runs `--roles worker` (the pollers, the span
   assembler, retention, the sweep and the heartbeat) with `Recreate`, because seshi wants
-  exactly one worker. It serves only `/healthz`, and the Service does not select it. Give it its
+  exactly one worker. It serves health probes only, and the Service does not select it. Give it its
   own sizing with `worker.resources` (and optional `worker.nodeSelector`, `worker.tolerations`,
   `worker.affinity`).
+
+During shutdown, each API pod waits `api.drainSeconds` (5 by default) for Kubernetes and
+the load balancer to stop sending it new requests. The kubelet then sends SIGTERM. seshi
+allows in-flight requests up to `config.server.shutdown_grace` (5 seconds by default, up to
+10 minutes) and gives background jobs up to 5 seconds in parallel. Set
+`terminationGracePeriodSeconds` to at least the preStop delay plus the larger of those two
+budgets plus 10 seconds for cleanup, which is 20 with the defaults. For example, use
+`api.drainSeconds: 25`, `config.server.shutdown_grace: 120s` and
+`terminationGracePeriodSeconds: 160` when uploads need a longer drain window. The kubelet
+skips preStop on forced deletion.
+
+The chart passes the budget it checked to seshi as `--set server.shutdown_grace=<ms>ms`, which
+wins over a `SESHI_SERVER__SHUTDOWN_GRACE` variable. It leaves the flag out for an image before
+0.37.0, which has no such setting and stops within 5 seconds.
+
+**Upgrading from chart 0.5.** Chart 0.5 ran the preStop delay only on split API pods and
+required `terminationGracePeriodSeconds` of at least `api.drainSeconds + 5`. Chart 0.6 runs it
+on the single pod too and requires the sum above. A release with a lower value, such as
+`terminationGracePeriodSeconds: 15`, fails to render on upgrade with a message that names the
+minimum. Raise it, or lower `api.drainSeconds`.
 
 Use `helm upgrade --atomic` when switching between 1 pod and split roles (`1 ↔ >1`) so a failed
 upgrade does not leave `deploy/<fullname>-worker` running beside a combined `api,worker` pod.
@@ -365,10 +640,10 @@ topologySpreadConstraints:
 With seshi's default SQLite index, each API pod keeps its own on an emptyDir and builds it
 from the bucket when it starts. Until a pod has caught up, its `GET /v1/search` and
 `GET /v1/changes/all` answer `503 index_building` with `Retry-After`, while the other pods
-answer normally; `/healthz` does not wait for the index, so the new pod takes traffic at once.
-A session one pod stores is searchable on the others within `search.interval`. Because one
-claim cannot serve every pod, the chart refuses `persistence.enabled` with more than one API
-pod, and a folder store, which lives on a claim.
+continue serving through the Service. The chart's default `/readyz` keeps the new pod out of
+the Service until it can read the index. Sessions become searchable on the other pods within
+`search.interval`. Use an emptyDir for each SQLite index in a split deployment. The chart
+refuses to mount one claim across split roles and refuses local LanceDB indexes in this mode.
 
 ### Autoscaling
 
@@ -442,17 +717,18 @@ config:
   them killed, and the worker passed `3Gi`. Start with a `3Gi` limit for API pods and `4Gi` for
   the worker (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`)
   if nodes enforce ephemeral-storage quotas.
-- **Search between compactions.** New rows join the full-text index only when the worker
-  compacts, at most every `search.lance.optimize` (`1h`). Until then every search scans them,
-  which took over 2 seconds with a few thousand uncompacted sessions. On a write-heavy
-  deployment lower it, and keep it above the time one compaction takes: about 2 minutes at 1M
-  records ([search.md](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb)).
+- **Search between compactions.** Searches scan new rows until the worker compacts them into
+  the full-text index. In seshi 0.37.0, the worker compacts after `search.lance.optimize`
+  (one hour by default) or once a table advances by `search.lance.optimize_commits` versions
+  (64 by default). A page can add several versions. Adjust these settings for your write rate.
+  [seshi search documentation](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb).
 - **Upgrading from chart 0.3.0** (seshi 0.29.0) rebuilds the index: seshi 0.36.1 reads a newer
   index format, so `GET /v1/search` answers `503 index_building` until the worker has read every
   feed again. That took about 20 seconds for 2,500 sessions on kind, and takes longer with more.
 - **A `gs://` store on another endpoint** (`store.endpoint`, or `STORAGE_EMULATOR_HOST` in
-  `extraEnv`) needs `config.search.lance.uri`, another bucket or a folder: LanceDB reaches only
-  Google's own Cloud Storage. The chart refuses it without one.
+  `extraEnv`) needs `config.search.lance.uri` pointing at another supported bucket, or a local
+  folder for a single pod. LanceDB supports the standard `https://storage.googleapis.com`
+  endpoint for GCS. Split roles require an object-store URI.
 
 Files from the chart reach every pod on each `helm upgrade`, which restarts them. A change made
 through the admin API is the one that needs `runtime_config: store`: without it the admin
@@ -485,6 +761,48 @@ ingress:
 
 `networkPolicy.enabled` admits traffic to the API port only from `networkPolicy.ingressFrom`
 (pods in the namespace when empty) and from the release's own `helm test` pod. With a separate
-worker pod, a second policy allows no ingress to it: it serves only `/healthz`, to the kubelet.
-Another policy of yours that selects the worker still adds what it allows. Egress is left
-alone: seshi reaches its bucket and any sources it polls.
+worker pod, a second policy denies ingress. The kubelet can still probe the worker on its node.
+NetworkPolicy rules are additive. With `networkPolicy.egress: null`, the chart leaves egress
+open. Set a Kubernetes egress rule list to restrict the API and worker, or `[]` to deny all
+egress. Allow DNS, bucket access, the platform's workload identity endpoint, and configured
+sources as needed. If you restrict ingress, add your load balancer traffic and health probe
+sources to `networkPolicy.ingressFrom` for the CNI you use.
+
+### Cloud load balancers
+
+Choose one `loadBalancer.preset`. You can select a preset independently of bucket
+provisioning. Use `service.annotations` and `ingress.annotations` for overrides.
+
+| Preset | Setup |
+|---|---|
+| `aws-nlb` | Install the AWS Load Balancer Controller. The chart sets `Service.type: LoadBalancer`, `service.k8s.aws/nlb` and IP targets, and turns NodePort allocation off. Set the scheme and any TLS annotations on the Service. An `aws-load-balancer-nlb-target-type: instance` annotation in `service.annotations` keeps the NodePorts that instance targets need. |
+| `aws-alb` | Install the AWS Load Balancer Controller and provide an IngressClass named `alb`, or set `ingress.className`. Set `ingress.enabled: true` and add hosts. Set `loadBalancer.awsAlb.certificateArn` to add HTTPS and redirect HTTP to port 443. Without a certificate, the load balancer listens on HTTP port 80 only. |
+| `gke-ingress` | Enable GKE Ingress. Set `ingress.enabled: true` and add hosts. The chart creates a BackendConfig and enables container-native load balancing. For an internal load balancer, see [below](#an-internal-gke-ingress). |
+| `gke-gateway` | Enable GKE Gateway and provide an existing single-cluster Gateway in `loadBalancer.gkeGateway.name`. The chart creates an HTTPRoute and two policies for the Service. If the Gateway is in another namespace, configure its listener to accept routes from the release namespace. |
+
+Cloud load balancers check `/healthz` to keep uploads and reads available during a search
+rebuild. Kubernetes readiness still controls when a pod joins the Service or NEG.
+The GKE backend request timeout and the ALB idle timeout default to 120 seconds to allow for
+large uploads. Set `loadBalancer.timeoutSeconds` to change them. GKE backend draining
+defaults to 30 seconds and is configurable with `loadBalancer.connectionDrainingSeconds`.
+Set the pod shutdown budget separately. Kubernetes treats an existing Service's
+`loadBalancerClass` as immutable once set. Plan for Service replacement when changing
+controllers.
+
+#### An internal GKE Ingress
+
+Set the Ingress annotation `kubernetes.io/ingress.class: gce-internal`. An internal Application
+Load Balancer needs a proxy-only subnet in the cluster's region and VPC network. Each region and
+network has one, which every internal Application Load Balancer there shares. The proxies reach
+the pods from that subnet's range, so a VPC firewall rule must allow it on the pods' port, 7200:
+
+```sh
+gcloud compute networks subnets create proxy-only \
+  --purpose=REGIONAL_MANAGED_PROXY --role=ACTIVE \
+  --region=us-central1 --network=default --range=10.129.0.0/23
+gcloud compute firewall-rules create allow-proxy-only-to-seshi \
+  --network=default --direction=INGRESS --action=ALLOW \
+  --rules=tcp:7200 --source-ranges=10.129.0.0/23
+```
+
+With `networkPolicy.enabled`, add the same range to `networkPolicy.ingressFrom` as an `ipBlock`.

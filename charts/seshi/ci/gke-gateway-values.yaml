@@ -1,0 +1,36 @@
+store:
+  url: gs://example-seshi-sessions/production
+cloud:
+  gcp:
+    enabled: true
+    projectId: example-seshi
+    location: us-central1
+    identity: serviceAccount
+loadBalancer:
+  preset: gke-gateway
+  gkeGateway:
+    name: shared-gateway
+    namespace: gateway-system
+    sectionName: https
+    hostnames: [seshi.example.com]
+api:
+  replicas: 2
+  drainSeconds: 25
+config:
+  server:
+    shutdown_grace: 120s
+terminationGracePeriodSeconds: 160
+networkPolicy:
+  enabled: true
+  egress: []
+podAnnotations:
+  example.com/annotation: value
+affinity:
+  nodeAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 50
+        preference:
+          matchExpressions:
+            - key: topology.kubernetes.io/zone
+              operator: In
+              values: [us-central1-a]

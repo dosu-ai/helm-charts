@@ -35,7 +35,7 @@ spec:
   {{- if $worker }}
   # Exactly one instance may run the worker, so an upgrade stops the old pod before starting
   # the new one. A pod deleted by hand can still overlap its replacement while it shuts down
-  # (within five seconds); seshi's checkpoints and deduplication tolerate that. Uploaders retry
+  # during shutdown; seshi's checkpoints and deduplication tolerate that. Uploaders retry
   # through the gap.
   strategy:
     type: Recreate
@@ -98,6 +98,12 @@ spec:
             - --set
             # Kubernetes expands $(NAME) in args; $$ keeps a $ in the URL as seshi.toml has it.
             - {{ printf "store.url=%s" $values.store.url | replace "$" "$$" | quote }}
+            {{- /* Always passed, so the budget the chart checked is the one seshi uses. Releases
+            before 0.37.0 have no such setting and stop within 5 seconds. */}}
+            {{- if not (include "seshi.imageBefore037" $root) }}
+            - --set
+            - {{ printf "server.shutdown_grace=%sms" (include "seshi.shutdownGraceMillis" $root) | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 7200
@@ -108,18 +114,15 @@ spec:
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          # /healthz is the one route that needs no token, and the one a worker-only pod serves.
-          # seshi answers it from the loop that also normalizes uploads and indexes, so a busy
-          # pod can take seconds: liveness and readiness wait 5, and liveness restarts the
-          # container only after a minute without an answer. A starting pod is not busy yet, so
-          # startup keeps the default second, and its two minutes.
+          # Uploads and indexing share the probe handler's event loop, so allow slow responses.
+          # Startup and liveness check HTTP availability even while the index builds.
           startupProbe:
             {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 2 "failureThreshold" 60) (deepCopy $values.probes.startup)) | nindent 12 }}
           livenessProbe:
             {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 10 "timeoutSeconds" 5 "failureThreshold" 6) (deepCopy $values.probes.liveness)) | nindent 12 }}
           readinessProbe:
-            {{- toYaml (mergeOverwrite (dict "httpGet" (dict "path" "/healthz" "port" "http") "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 3) (deepCopy $values.probes.readiness)) | nindent 12 }}
-          {{- if and (not $worker) (gt (int $values.api.drainSeconds) 0) }}
+            {{- include "seshi.readinessProbe" (dict "root" $root "server" $server) | nindent 12 }}
+          {{- if and $server (gt (int $values.api.drainSeconds) 0) }}
           # seshi closes its listener on SIGTERM, while the Service and kube-proxy may still send
           # it requests for a moment. The pod keeps serving for drainSeconds first.
           lifecycle:
@@ -154,7 +157,7 @@ spec:
         # both roles may keep it on the claim; several API pods each rebuild theirs from the
         # bucket, or read the shared LanceDB index there.
         - name: data
-          {{- if and $values.persistence.enabled (not (include "seshi.splitRoles" $root)) $server }}
+          {{- if and (include "seshi.useDataClaim" $root) $server }}
           persistentVolumeClaim:
             claimName: {{ include "seshi.dataClaimName" $root | quote }}
           {{- else if $emptyDir.dataSizeLimit }}
