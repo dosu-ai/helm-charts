@@ -193,12 +193,17 @@ scheme. Without a Secret, a store on AWS, Azure or Google Cloud uses the pod's i
 The container (Azure) or bucket must exist; seshi does not create it. `store.credentials.accessKeyId`
 and `secretAccessKey` make the Secret for you, for `s3://` and `r2://` only.
 
+The association names the ServiceAccount the pods run as: `serviceAccount.name`, or the release's
+full name when that is empty (`seshi` for the install above). When the bucket is encrypted with a
+KMS key of your own (SSE-KMS), the role also needs `kms:GenerateDataKey` and `kms:Decrypt` on
+that key: seshi reads each object back after writing it there.
+
 An `s3://` store with no keys and no Pod Identity association asks the instance metadata service
 for the node's role, which every pod on the node shares. `AWS_EC2_METADATA_DISABLED: "true"` in
 `extraEnv` turns that off, so a missing association stops seshi instead.
 
 ```yaml
-# AWS, through EKS Pod Identity: associate the role with the ServiceAccount "seshi"
+# AWS, through EKS Pod Identity: associate the role with the release's ServiceAccount
 store:
   url: s3://acme-sessions/seshi
   region: us-east-1
