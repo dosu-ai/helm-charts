@@ -120,8 +120,10 @@ echo "store $(cat /work/store-id): $url"
 {{/* Before anything is recorded: can seshi read the bucket? A wrong key, a role not attached yet
 or an endpoint out of reach stops the Job here, where a retry costs nothing: the status ConfigMap
 does not say `minting` yet, so no later run takes this one for a mint that was lost.
-`seshi workers status` opens the bucket as `seshi admin init` will, and writes nothing. It exits
-0 when it has read the bucket, and 8 when it has and something about the workers wants
+`seshi workers status` opens the bucket as `seshi admin init` will, and makes no token. It is not
+strictly read-only: with `store.org` set and a marker that names no org, it records the org, as
+the release's own server pod does when it starts with the same config. It exits 0 when it has
+read the bucket, and 8 when it has and something about the workers wants
 attention, which is not this step's business. It also refuses a bucket with no seshi in it yet,
 which is what a first install can look like and is no failure to reach it. Should a later seshi
 word that refusal differently, the step fails until the server pod has started and left its
