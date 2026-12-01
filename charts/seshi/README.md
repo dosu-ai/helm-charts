@@ -374,10 +374,50 @@ do sleep 15; done
 kubectl -n seshi delete pod seshi-pod-identity-check
 ```
 
-An injected credential still depends on IAM trusting the role, which can take up to a minute
-longer. Until then, seshi and the bootstrap Job get `AccessDenied` from STS: seshi exits and
-Kubernetes restarts it, and the Job retries, so both recover without help. A few restarts in the
-first minute are expected.
+An injected credential endpoint does not mean credentials work yet. The Pod Identity Agent
+still has to get them from EKS, and IAM changes take effect eventually, with no fixed bound. A
+seshi pod that starts too early exits and Kubernetes restarts it, but the bootstrap Job gives up
+after 6 retries and fails the upgrade. So also check that a pod as the seshi ServiceAccount can
+call STS:
+
+```sh
+cat > pod-identity-sts.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: seshi-pod-identity-sts
+spec:
+  serviceAccountName: seshi
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: sts
+      image: public.ecr.aws/aws-cli/aws-cli:2.27.50
+      args: [sts, get-caller-identity]
+      env:
+        - { name: HOME, value: /tmp }
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: tmp, mountPath: /tmp }
+  volumes:
+    - { name: tmp, emptyDir: {} }
+EOF
+until
+  kubectl -n seshi delete pod seshi-pod-identity-sts --ignore-not-found --wait
+  kubectl -n seshi create -f pod-identity-sts.yaml >/dev/null &&
+    kubectl -n seshi wait pod seshi-pod-identity-sts --timeout=2m \
+      --for=jsonpath='{.status.phase}'=Succeeded
+do sleep 15; done
+kubectl -n seshi logs seshi-pod-identity-sts
+kubectl -n seshi delete pod seshi-pod-identity-sts
+```
 
 Then start seshi and bootstrap the first tokens in the same release:
 
@@ -795,9 +835,22 @@ Set the pod shutdown budget separately. Kubernetes treats an existing Service's
 controllers.
 
 A LoadBalancer Service, including the `aws-nlb` preset, accepts every client address by
-default. Set `service.loadBalancerSourceRanges` to the CIDRs that may connect. The AWS Load
-Balancer Controller turns it into security group rules. A GKE Ingress or Gateway takes no source
-ranges, so restrict those with a Cloud Armor policy or an internal load balancer.
+default. Set `service.loadBalancerSourceRanges` to the CIDRs that may connect. Kubernetes refuses a
+range with host bits set, so write `203.0.113.0/24`, not `203.0.113.4/24`.
+
+- AWS Load Balancer Controller 2.6 and later turn the ranges into rules on the security group it
+  creates for a new NLB. A nonempty list wins over the
+  `service.beta.kubernetes.io/load-balancer-source-ranges` annotation.
+- An NLB created without a security group, by an older controller or with security groups turned
+  off, keeps working without one, and with IP targets it does not enforce the ranges. Replace
+  that Service to get a security group.
+- With your own frontend security groups (`aws-load-balancer-security-groups`), the controller
+  leaves their rules to you, so put the ranges there.
+- IPv6 ranges need a dual-stack NLB (`aws-load-balancer-ip-address-type: dualstack`).
+
+A GKE Ingress or Gateway takes no source ranges. Restrict those with a Cloud Armor policy on the
+BackendConfig or GCPBackendPolicy. An internal load balancer limits reachability to networks that
+can reach it.
 
 #### An internal GKE Ingress
 

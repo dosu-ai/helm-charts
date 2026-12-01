@@ -6,7 +6,7 @@ wait until a new pod as the ServiceAccount {{ include "seshi.serviceAccountName"
 Then upgrade with cloud.aws.provisionOnly=false. Set bootstrap.runOnUpgrade=true on that
 upgrade if you want the Job to create the first tokens.
 {{- else }}
-seshi {{ include "seshi.imageTag" . }} is starting as {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
+{{ include "seshi.image" . }} is starting as {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
 
 {{- $hpa := .Values.api.autoscaling | default dict }}
 {{- if $hpa.enabled }}
