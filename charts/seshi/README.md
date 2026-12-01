@@ -358,7 +358,7 @@ spec:
     seccompProfile: { type: RuntimeDefault }
   containers:
     - name: check
-      image: ghcr.io/dosu-ai/seshi:0.37.0
+      image: ghcr.io/dosu-ai/seshi:0.40.0
       args: [--version]
       securityContext:
         allowPrivilegeEscalation: false
@@ -739,8 +739,10 @@ podDisruptionBudget:
 With `search.backend: lance` ([search.md](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb)),
 seshi keeps one index in the bucket, under `search/<deployment>/`, reached with the store's
 keys. The worker pod writes it and every API pod reads it, so a new API pod answers search at
-once instead of building its own copy. A session is searchable on every pod within
-`search.lance.read_consistency` (5 seconds) of the worker's commit.
+once instead of building its own copy. While at most `search.lance.scan_rows` rows are
+unindexed, a session is searchable on every pod within `search.lance.read_consistency`
+(5 seconds) of the worker's commit. Past that, searches read the index alone and answer
+`partial: true` until a compaction indexes the session; see "Search between compactions" below.
 
 ```yaml
 api:
@@ -762,10 +764,18 @@ config:
   them killed, and the worker passed `3Gi`. Start with a `3Gi` limit for API pods and `4Gi` for
   the worker (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`)
   if nodes enforce ephemeral-storage quotas.
-- **Search between compactions.** Searches scan new rows until the worker compacts them into
-  the full-text index. In seshi 0.37.0, the worker compacts after `search.lance.optimize`
-  (one hour by default) or once a table advances by `search.lance.optimize_commits` versions
-  (64 by default). A page can add several versions. Adjust these settings for your write rate.
+- **Search between compactions.** New rows reach the full-text index only when the worker
+  compacts `events`. From seshi 0.40.0, the worker compacts once `search.lance.optimize_rows`
+  rows are unindexed (10,000 by default), checking after every page it commits, and a search
+  scans the unindexed rows only while there are at most `search.lance.scan_rows` (20,000 by
+  default). Past that, a search reads the index alone and answers `partial: true`, so it stays
+  fast during a large upload, and the newest sessions appear once a compaction has indexed them.
+  `scan_rows` is not a hard cap: a filtered search scans every unindexed row while one of the
+  table's scalar indexes is behind the full-text index, and any search does when seshi cannot
+  read the index statistics. Size API pods for that work as well.
+  On EKS (S3) and GKE (GCS), with 24 clients uploading for 7 minutes, median search was 175 to
+  187 ms, and every upload was searchable 4.5 to 12 minutes after the uploads stopped, because a
+  compaction there takes 35 to 120 seconds.
   [seshi search documentation](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb).
 - **Upgrading from chart 0.3.0** (seshi 0.29.0) rebuilds the index: seshi 0.36.1 reads a newer
   index format, so `GET /v1/search` answers `503 index_building` until the worker has read every
