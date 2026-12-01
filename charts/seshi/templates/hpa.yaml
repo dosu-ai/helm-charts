@@ -1,3 +1,4 @@
+{{- if not (include "seshi.provisionOnly" .) }}
 {{- $hpa := .Values.api.autoscaling | default dict }}
 {{- if $hpa.enabled }}
 apiVersion: autoscaling/v2
@@ -34,4 +35,5 @@ spec:
   behavior:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+{{- end }}
 {{- end }}

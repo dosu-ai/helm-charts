@@ -36,11 +36,81 @@ const CONCURRENCY = Math.min(8, Math.max(2, availableParallelism()));
 
 const S3 = ["--set", "store.url=s3://b/p"];
 
+const ACK_APIS = [
+  "s3.services.k8s.aws/v1alpha1",
+  "iam.services.k8s.aws/v1alpha1",
+  "eks.services.k8s.aws/v1alpha1",
+];
+const KCC_APIS = ["storage.cnrm.cloud.google.com/v1beta1", "iam.cnrm.cloud.google.com/v1beta1"];
+const FIXTURE_APIS: Record<string, string[]> = {
+  "ack-nlb-values.yaml": ACK_APIS,
+  "gke-ingress-values.yaml": [...KCC_APIS, "cloud.google.com/v1"],
+  "gke-gateway-values.yaml": [...KCC_APIS, "gateway.networking.k8s.io/v1", "networking.gke.io/v1"],
+};
+const apiFlags = (apis: string[]) => apis.flatMap((api) => ["--api-versions", api]);
+
 /** Values the chart must refuse, each with what its error must say. values.schema.json refuses
  * some before the templates do, and Helm 3 and 4 word that differently, so the expected text
  * is the part both share. */
 const REFUSED: { name: string; args: string[]; error: string }[] = [
   { name: "no store", args: [], error: "store.url is required" },
+  {
+    name: "a local LanceDB index with several API pods",
+    args: [
+      ...S3,
+      "--set",
+      "config.search.backend=lance,config.search.lance.uri=file:///data/lance,api.replicas=3",
+    ],
+    error: "need a shared index",
+  },
+  {
+    name: "a local LanceDB index with HPA",
+    args: [
+      ...S3,
+      "--set",
+      "config.search.backend=lance,config.search.lance.uri=/data/lance,api.autoscaling.enabled=true",
+    ],
+    error: "need a shared index",
+  },
+  {
+    name: "an API shutdown without time for cleanup",
+    args: [...S3, "--set", "config.server.shutdown_grace=30s,terminationGracePeriodSeconds=45"],
+    error: "terminationGracePeriodSeconds must exceed",
+  },
+  {
+    name: "zero seshi shutdown grace",
+    args: [...S3, "--set", "config.server.shutdown_grace=0s"],
+    error: "shutdown_grace must be above 0",
+  },
+  {
+    name: "a load balancer class on a ClusterIP Service",
+    args: [...S3, "--set", "service.loadBalancerClass=service.k8s.aws/nlb"],
+    error: "requires service.type=LoadBalancer",
+  },
+  {
+    name: "a chart-managed AWS bucket without ACK",
+    args: ["-f", join(CI_VALUES, "ack-nlb-values.yaml")],
+    error: "needs the s3.services.k8s.aws/v1alpha1 API",
+  },
+  {
+    name: "a chart-managed GCP bucket without Config Connector",
+    args: ["-f", join(CI_VALUES, "gke-ingress-values.yaml")],
+    error: "needs the storage.cnrm.cloud.google.com/v1beta1 API",
+  },
+  {
+    name: "a GKE Ingress without BackendConfig",
+    args: ["-f", join(CI_VALUES, "gke-ingress-values.yaml"), ...apiFlags(KCC_APIS)],
+    error: "needs the cloud.google.com/v1 API",
+  },
+  {
+    name: "a GKE Gateway without networking policies",
+    args: [
+      "-f",
+      join(CI_VALUES, "gke-gateway-values.yaml"),
+      ...apiFlags([...KCC_APIS, "gateway.networking.k8s.io/v1"]),
+    ],
+    error: "needs the networking.gke.io/v1 API",
+  },
   {
     name: "a file store without a claim",
     args: ["--set", "store.url=file:///data/store"],
@@ -446,6 +516,7 @@ interface Container {
   name: string;
   image: string;
   args?: string[];
+  readinessProbe?: { httpGet?: { path?: string } };
   env?: EnvVar[];
   resources?: { requests?: Record<string, string> };
   volumeMounts?: { name: string; mountPath: string; subPath?: string }[];
@@ -475,11 +546,19 @@ interface Scaling {
   minAvailable?: number | string;
   selector?: { matchLabels?: Record<string, string> };
 }
+interface Metadata {
+  name?: string;
+  annotations?: Record<string, string>;
+}
 interface Manifest {
   kind?: string;
-  metadata?: { name?: string };
+  metadata?: Metadata;
   data?: Record<string, string>;
-  spec?: PodSpec & Scaling & { template?: { spec?: PodSpec } };
+  spec?: PodSpec &
+    Scaling & {
+      loadBalancerClass?: string;
+      template?: { spec?: PodSpec; metadata?: Metadata };
+    };
 }
 
 async function run(cmd: string[], stdin?: string) {
@@ -627,7 +706,10 @@ async function checkValues(file: string, scratch: string): Promise<string> {
   const values = join(CI_VALUES, file);
   const [, rendered] = await Promise.all([
     must(["helm", "lint", CHART, "-f", values, "--strict"], `helm lint -f ${file}`),
-    must(["helm", "template", RELEASE, CHART, "-f", values], `helm template -f ${file}`),
+    must(
+      ["helm", "template", RELEASE, CHART, "-f", values, ...apiFlags(FIXTURE_APIS[file] ?? [])],
+      `helm template -f ${file}`,
+    ),
   ]);
   const docs = manifests(rendered);
 
@@ -641,6 +723,10 @@ async function checkValues(file: string, scratch: string): Promise<string> {
 
   checkRoles(file, docs);
   if (file === "scale-values.yaml") checkScale(docs);
+  if (file === "gke-ingress-values.yaml" && docs.some((d) => d.kind === "PersistentVolumeClaim")) {
+    throw new Error(`${file}: created a PVC for a remote LanceDB index`);
+  }
+  if (file === "gke-gateway-values.yaml") checkHookPods(docs);
   const deployment = docs.find((d) => d.kind === "Deployment");
   const spec = deployment && podSpec(deployment);
   const container = spec?.containers.find((c) => c.name === "seshi");
@@ -686,6 +772,80 @@ async function checkValues(file: string, scratch: string): Promise<string> {
     if (!origins.has(dropIn)) throw new Error(`seshi never read the drop-in ${dropIn}`);
   }
   return rendered;
+}
+
+function checkHookPods(docs: Manifest[]): void {
+  const job = find(docs, "Job", "seshi-bootstrap");
+  const test = find(docs, "Pod", "seshi-test");
+  for (const pod of [job.spec?.template, test]) {
+    if (!pod?.spec?.affinity || pod.metadata?.annotations?.["example.com/annotation"] !== "value") {
+      throw new Error("bootstrap and helm test must inherit affinity and podAnnotations");
+    }
+  }
+}
+
+async function checkCloudStaging(): Promise<string[]> {
+  const args = [
+    "helm",
+    "template",
+    RELEASE,
+    CHART,
+    "-f",
+    join(CI_VALUES, "ack-nlb-values.yaml"),
+    ...apiFlags(ACK_APIS),
+  ];
+  const [staged, running] = await Promise.all([
+    must([...args, "--set", "cloud.aws.provisionOnly=true"], "stage EKS resources"),
+    must([...args, "--is-upgrade"], "start seshi after staging EKS resources"),
+  ]);
+  const stagedDocs = manifests(staged);
+  for (const kind of ["Bucket", "Role", "PodIdentityAssociation", "ServiceAccount"]) {
+    const doc = find(stagedDocs, kind, RELEASE);
+    if (doc.metadata?.annotations?.["helm.sh/hook"]) {
+      throw new Error(`${kind} must be owned by the release`);
+    }
+  }
+  if (stagedDocs.some((doc) => ["Deployment", "Job", "Pod"].includes(doc.kind ?? ""))) {
+    throw new Error("staging EKS resources started pods before Pod Identity was ready");
+  }
+  const runningDocs = manifests(running);
+  find(runningDocs, "Deployment", RELEASE);
+  if (
+    find(runningDocs, "Job", "seshi-bootstrap").metadata?.annotations?.["helm.sh/hook"] !==
+    "post-install,post-upgrade"
+  ) {
+    throw new Error("the staged EKS install cannot bootstrap on upgrade");
+  }
+  return [staged, running];
+}
+
+async function checkProbeAndServiceOverrides(): Promise<string[]> {
+  const base = ["helm", "template", RELEASE, CHART, ...S3];
+  const [defaulted, overridden] = await Promise.all([
+    must(base, "single API pod readiness"),
+    must(
+      [
+        ...base,
+        "--set",
+        "probes.readinessPath=/healthz,service.type=LoadBalancer,service.loadBalancerClass=example.com/nlb,api.replicas=2",
+      ],
+      "readiness and LoadBalancer class overrides",
+    ),
+  ]);
+  for (const out of [defaulted, overridden]) {
+    const docs = manifests(out);
+    if (
+      seshiContainer(find(docs, "Deployment", RELEASE)).readinessProbe?.httpGet?.path !== "/healthz"
+    ) {
+      throw new Error("single API pod and explicit /healthz override must use /healthz");
+    }
+  }
+  if (
+    find(manifests(overridden), "Service", RELEASE).spec?.loadBalancerClass !== "example.com/nlb"
+  ) {
+    throw new Error("the Service lost its custom loadBalancerClass");
+  }
+  return [defaulted, overridden];
 }
 
 /** Exactly one pod runs the worker, the pods the Service selects serve the API, and an
@@ -751,6 +911,12 @@ function checkScale(docs: Manifest[]): void {
   }
   if (podSpec(worker)?.topologySpreadConstraints !== undefined) {
     fail("the worker pod carries topologySpreadConstraints");
+  }
+  if (seshiContainer(server).readinessProbe?.httpGet?.path !== "/readyz") {
+    fail("autoscaled API pods must wait for the search index");
+  }
+  if (seshiContainer(worker).readinessProbe?.httpGet?.path !== "/healthz") {
+    fail("worker probes must use /healthz");
   }
   const memory = seshiContainer(worker).resources?.requests?.memory;
   if (memory !== "2Gi") fail(`the worker requests ${memory} memory, not worker.resources' 2Gi`);
@@ -1173,11 +1339,25 @@ async function checkFingerprints(scratch: string): Promise<void> {
   }
 }
 
-async function kubeconform(rendered: string[]): Promise<boolean> {
-  if (Bun.which("kubeconform") === null) return false;
-  const result = await run(["kubeconform", "-strict", "-summary", "-"], rendered.join("\n---\n"));
+async function kubeconform(rendered: string[]): Promise<string> {
+  if (Bun.which("kubeconform") === null) return "skipped kubeconform: not on PATH";
+  const catalog =
+    "https://raw.githubusercontent.com/datreeio/CRDs-catalog/b50f3fbc45169a14b6d2d3f767b32fd96ef4a3fa";
+  const result = await run(
+    [
+      "kubeconform",
+      "-strict",
+      "-summary",
+      "-schema-location",
+      "default",
+      "-schema-location",
+      `${catalog}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json`,
+      "-",
+    ],
+    rendered.join("\n---\n"),
+  );
   if (result.code !== 0) throw new Error(`kubeconform:\n${result.stdout}${result.stderr}`);
-  return true;
+  return result.stdout.trim();
 }
 
 if (import.meta.main) {
@@ -1193,14 +1373,17 @@ if (import.meta.main) {
     const files = readdirSync(CI_VALUES)
       .filter((f) => f.endsWith("-values.yaml"))
       .sort();
-    const [valuesRendered, awkwardRendered, otherRendered] = await Promise.all([
-      mapLimit(files, CONCURRENCY, (file) => checkValues(file, scratch)),
-      checkAwkwardInputs(),
-      checkRenders(),
-      checkRefused(),
-      checkNotes(scratch),
-      checkFingerprints(scratch),
-    ]);
+    const [valuesRendered, awkwardRendered, otherRendered, cloudRendered, probeRendered] =
+      await Promise.all([
+        mapLimit(files, CONCURRENCY, (file) => checkValues(file, scratch)),
+        checkAwkwardInputs(),
+        checkRenders(),
+        checkCloudStaging(),
+        checkProbeAndServiceOverrides(),
+        checkRefused(),
+        checkNotes(scratch),
+        checkFingerprints(scratch),
+      ]);
     for (const file of files) {
       console.log(`ok ${file}: lint, template, config check, drop-ins read`);
     }
@@ -1209,10 +1392,15 @@ if (import.meta.main) {
     console.log(`ok release names ${AWKWARD_RELEASES.join(", ")}; $ in store.url`);
     console.log("ok a 0.2.0 release with --reuse-values; worker.* overrides");
     console.log(`ok NOTES.txt: ${NOTES.length} search settings`);
-    const rendered = [...valuesRendered, ...awkwardRendered, ...otherRendered];
-    console.log(
-      (await kubeconform(rendered)) ? "ok kubeconform" : "skipped kubeconform: not on PATH",
-    );
+    console.log("ok staged EKS install, API probe defaults and Service class overrides");
+    const rendered = [
+      ...valuesRendered,
+      ...awkwardRendered,
+      ...otherRendered,
+      ...cloudRendered,
+      ...probeRendered,
+    ];
+    console.log(await kubeconform(rendered));
   } catch (err) {
     console.error(`seshi-check: ${(err as Error).message}`);
     process.exitCode = 1;

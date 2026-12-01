@@ -1,0 +1,103 @@
+{{- $aws := (.Values.cloud | default dict).aws | default dict }}
+{{- if $aws.enabled }}
+{{- $name := include "seshi.fullname" . }}
+{{- $bucket := include "seshi.bucket" .Values.store.url }}
+{{- $region := .Values.store.region }}
+{{- $sa := include "seshi.serviceAccountName" . }}
+{{- $partition := $aws.partition | default "aws" }}
+{{- $cluster := printf "arn:%s:eks:%s:%s:cluster/%s" $partition $region $aws.accountId $aws.clusterName }}
+{{- $role := printf "seshi-%s" (printf "%s/%s/%s" $cluster .Release.Namespace .Release.Name | sha256sum | trunc 24) }}
+{{- $bucketARN := printf "arn:%s:s3:::%s" $partition $bucket }}
+{{- $prefix := trimAll "/" (trimPrefix (printf "s3://%s" $bucket) .Values.store.url) }}
+{{- $objectPrefix := ternary (printf "%s/" $prefix) "" (ne $prefix "") }}
+{{- $list := dict "Effect" "Allow" "Action" "s3:ListBucket" "Resource" $bucketARN }}
+{{- if $prefix }}
+{{- $_ := set $list "Condition" (dict "StringLike" (dict "s3:prefix" (printf "%s/*" $prefix))) }}
+{{- end }}
+{{- $objects := dict "Effect" "Allow" "Action" (list "s3:GetObject" "s3:PutObject" "s3:DeleteObject" "s3:AbortMultipartUpload" "s3:ListMultipartUploadParts") "Resource" (printf "%s/%s*" $bucketARN $objectPrefix) }}
+{{- $location := dict "Effect" "Allow" "Action" "s3:GetBucketLocation" "Resource" $bucketARN }}
+{{- $statements := list $list $objects $location }}
+{{- if $aws.kmsKeyArn }}
+{{- $kms := dict "Effect" "Allow" "Action" (list "kms:Decrypt" "kms:GenerateDataKey") "Resource" $aws.kmsKeyArn }}
+{{- $statements = append $statements $kms }}
+{{- end }}
+{{- $tags := dict "aws:RequestTag/eks-cluster-arn" $cluster "aws:RequestTag/kubernetes-namespace" .Release.Namespace "aws:RequestTag/kubernetes-service-account" $sa }}
+{{- $trust := dict "Effect" "Allow" "Principal" (dict "Service" "pods.eks.amazonaws.com") "Action" (list "sts:AssumeRole" "sts:TagSession") "Condition" (dict "StringEquals" $tags) }}
+apiVersion: s3.services.k8s.aws/v1alpha1
+kind: Bucket
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "seshi.releaseLabels" . | nindent 4 }}
+  annotations:
+    services.k8s.aws/region: {{ $region | quote }}
+    services.k8s.aws/deletion-policy: {{ $aws.deletionPolicy | default "retain" | quote }}
+    services.k8s.aws/adoption-policy: adopt-or-create
+    services.k8s.aws/adoption-fields: {{ dict "name" $bucket | toJson | quote }}
+spec:
+  name: {{ $bucket | quote }}
+  {{- if ne $region "us-east-1" }}
+  createBucketConfiguration:
+    locationConstraint: {{ $region | quote }}
+  {{- end }}
+  versioning:
+    status: {{ ternary "Suspended" "Enabled" (eq $aws.versioning false) }}
+  publicAccessBlock:
+    blockPublicACLs: true
+    blockPublicPolicy: true
+    ignorePublicACLs: true
+    restrictPublicBuckets: true
+  encryption:
+    rules:
+      - applyServerSideEncryptionByDefault:
+          {{- if $aws.kmsKeyArn }}
+          sseAlgorithm: aws:kms
+          kmsMasterKeyID: {{ $aws.kmsKeyArn | quote }}
+          {{- else }}
+          sseAlgorithm: AES256
+          {{- end }}
+  {{- with $aws.tags }}
+  tagging:
+    tagSet:
+      {{- range $key, $value := . }}
+      - key: {{ $key | quote }}
+        value: {{ $value | quote }}
+      {{- end }}
+  {{- end }}
+  {{- with $aws.lifecycleRules }}
+  lifecycle:
+    rules:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+---
+apiVersion: iam.services.k8s.aws/v1alpha1
+kind: Role
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "seshi.releaseLabels" . | nindent 4 }}
+spec:
+  name: {{ $role | quote }}
+  assumeRolePolicyDocument: {{ dict "Version" "2012-10-17" "Statement" (list $trust) | toJson | quote }}
+  inlinePolicies:
+    seshi-store: {{ dict "Version" "2012-10-17" "Statement" $statements | toJson | quote }}
+---
+apiVersion: eks.services.k8s.aws/v1alpha1
+kind: PodIdentityAssociation
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "seshi.releaseLabels" . | nindent 4 }}
+  annotations:
+    services.k8s.aws/region: {{ $region | quote }}
+spec:
+  clusterName: {{ $aws.clusterName | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  serviceAccount: {{ $sa | quote }}
+  roleRef:
+    from:
+      name: {{ $name | quote }}
+{{- end }}

@@ -116,14 +116,17 @@ app.kubernetes.io/component: server
 {{- if include "seshi.folderStore" . }}
 {{- fail "api.replicas / api.autoscaling: a folder store lives on one pod's claim; several API pods need a bucket" }}
 {{- end }}
-{{- if .Values.persistence.enabled }}
+{{- if include "seshi.useDataClaim" . }}
 {{- fail "api.replicas above 1 or api.autoscaling.enabled with persistence.enabled: one claim cannot serve several API pods, so each keeps /data on an emptyDir" }}
 {{- end }}
+{{- end }}
 {{- $grace := int (include "seshi.terminationGracePeriodSeconds" .) }}
-{{- if gt (add (int .Values.api.drainSeconds) 5) $grace }}
-{{- fail (printf "api.drainSeconds (%d) must leave at least 5 seconds before terminationGracePeriodSeconds (%d)" (int .Values.api.drainSeconds) $grace) }}
+{{- $drain := int .Values.api.drainSeconds }}
+{{- $shutdown := int (include "seshi.shutdownGraceMillis" .) }}
+{{- if le (mul $grace 1000) (add (mul $drain 1000) (max 5000 $shutdown) 10000) }}
+{{- fail "terminationGracePeriodSeconds must exceed api.drainSeconds + max(server.shutdown_grace, 5s) + 10s" }}
 {{- end }}
-{{- end }}
+{{- include "seshi.validateCloud" . }}
 {{- $hpa := .Values.api.autoscaling | default dict }}
 {{- if $hpa.enabled }}
 {{- range $key := list "minReplicas" "maxReplicas" }}
@@ -181,16 +184,25 @@ the HPA cannot calculate utilization. */}}
 {{- end }}
 {{- $c := .Values.store.credentials }}
 {{- $scheme := include "seshi.storeScheme" . }}
-{{- /* LanceDB reaches only Google's own Cloud Storage, so a shared index for a gs:// store on
-another endpoint needs a location of its own. seshi's config check does not catch it. */}}
-{{- $search := (.Values.config | default dict).search | default dict }}
-{{- if and (eq $scheme "gs") (eq (toString $search.backend) "lance") (not ($search.lance | default dict).uri) }}
+{{- $search := get $config "search" | default dict }}
+{{- if eq (toString $search.backend) "lance" }}
+{{- $lance := $search.lance | default dict }}
+{{- $uri := $lance.uri | default $url }}
+{{- if and (include "seshi.splitRoles" .) (include "seshi.localLance" .) }}
+{{- fail "config.search.lance.uri: several API pods need a shared index in object storage" }}
+{{- end }}
+{{- if hasPrefix "gs://" $uri }}
+{{- $endpoint := $lance.endpoint | default "" }}
+{{- if and (not $endpoint) (eq $scheme "gs") (eq (include "seshi.bucket" $uri) (include "seshi.bucket" $url)) }}
+{{- $endpoint = .Values.store.endpoint }}
+{{- end }}
 {{- $emulator := false }}
 {{- range .Values.extraEnv }}
 {{- if eq .name "STORAGE_EMULATOR_HOST" }}{{ $emulator = true }}{{ end }}
 {{- end }}
-{{- if or .Values.store.endpoint $emulator }}
+{{- if or (and $endpoint (not (regexMatch "^https://storage[.]googleapis[.]com/?$" $endpoint))) (and (not $endpoint) $emulator) }}
 {{- fail "config.search.backend lance: LanceDB cannot reach a gs:// store on another endpoint (store.endpoint or STORAGE_EMULATOR_HOST); set config.search.lance.uri to another bucket or a folder" }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if and $c.accessKeyId (not $c.existingSecret) (has $scheme (list "az" "gs")) }}
@@ -210,6 +222,9 @@ another endpoint needs a location of its own. seshi's config check does not catc
 {{- end }}
 {{- if and $c.accessKeyId (not $c.existingSecret) $c.keys.sessionToken }}
 {{- fail "store.credentials.keys.sessionToken names a key in your own Secret: with temporary credentials, use store.credentials.existingSecret" }}
+{{- end }}
+{{- if and .Values.service.loadBalancerClass (ne .Values.service.type "LoadBalancer") (not ((.Values.loadBalancer | default dict).preset | eq "aws-nlb")) }}
+{{- fail "service.loadBalancerClass requires service.type=LoadBalancer" }}
 {{- end }}
 {{- $podLabels := .Values.podLabels | default dict }}
 {{- range $label := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
@@ -308,6 +323,17 @@ and the chart's packs set by the chart. */}}
 - name: GOOGLE_APPLICATION_CREDENTIALS
   value: {{ include "seshi.gcsKeyDir" . }}/key.json
 {{- end }}
+{{- $aws := (.Values.cloud | default dict).aws | default dict }}
+{{- if $aws.enabled }}
+{{- $metadataDisabled := false }}
+{{- range .Values.extraEnv }}
+{{- if eq .name "AWS_EC2_METADATA_DISABLED" }}{{ $metadataDisabled = true }}{{ end }}
+{{- end }}
+{{- if not $metadataDisabled }}
+- name: AWS_EC2_METADATA_DISABLED
+  value: "true"
+{{- end }}
+{{- end }}
 {{- with .Values.extraEnv }}
 {{ toYaml . }}
 {{- end }}
@@ -378,4 +404,52 @@ release upgraded from chart 0.2.0 with --reuse-values. */}}
 {{/* A value as one single-quoted shell word: 'team'\''s' for team's. */}}
 {{- define "seshi.shellQuote" -}}
 {{- printf "'%s'" (replace "'" "'\\''" .) }}
+{{- end }}
+
+{{/* Seshi accepts integer milliseconds or a duration string in server.shutdown_grace. */}}
+{{- define "seshi.shutdownGraceMillis" -}}
+{{- $server := (.Values.config | default dict).server | default dict }}
+{{- $ms := 5000 }}
+{{- if hasKey $server "shutdown_grace" }}
+{{- $value := get $server "shutdown_grace" }}
+{{- $text := toString $value }}
+{{- if not (or (and (kindIs "string" $value) (regexMatch `^[0-9]+(ms|s|m|h|d|w)$` $text)) (and (not (kindIs "string" $value)) (regexMatch `^[0-9]+$` $text))) }}
+{{- fail "config.server.shutdown_grace must be integer milliseconds or a duration such as 30s" }}
+{{- end }}
+{{- $unit := regexFind `[a-z]+$` $text | default "ms" }}
+{{- $digits := regexReplaceAll `^0+` (trimSuffix $unit $text) "" }}
+{{- if gt (len $digits) 6 }}
+{{- fail "config.server.shutdown_grace must be above 0 and at most 10m" }}
+{{- end }}
+{{- $ms = mul (atoi $digits) (index (dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000) $unit) }}
+{{- if or (le $ms 0) (gt $ms 600000) }}
+{{- fail "config.server.shutdown_grace must be above 0 and at most 10m" }}
+{{- end }}
+{{- end }}
+{{- $ms }}
+{{- end }}
+
+{{- define "seshi.readinessPath" -}}
+{{- if and .server .root.Values.probes.readinessPath -}}
+{{- .root.Values.probes.readinessPath -}}
+{{- else if and .server (include "seshi.splitRoles" .root) -}}
+/readyz
+{{- else -}}
+/healthz
+{{- end -}}
+{{- end }}
+
+{{- define "seshi.localLance" -}}
+{{- $search := (.Values.config | default dict).search | default dict }}
+{{- $uri := ($search.lance | default dict).uri | default .Values.store.url }}
+{{- if and (eq (toString $search.backend) "lance") (or (hasPrefix "/" $uri) (hasPrefix "file:" $uri)) }}true{{ end }}
+{{- end }}
+
+{{- define "seshi.useDataClaim" -}}
+{{- $search := (.Values.config | default dict).search | default dict }}
+{{- if and .Values.persistence.enabled (or (ne (toString $search.backend) "lance") (include "seshi.folderStore" .) (include "seshi.localLance" .)) }}true{{ end }}
+{{- end }}
+
+{{- define "seshi.bucket" -}}
+{{- regexReplaceAll `^[a-z0-9]+://([^/]+).*$` . "${1}" }}
 {{- end }}

@@ -1,8 +1,14 @@
+{{- if include "seshi.provisionOnly" . }}
+The release has created the ACK resources for {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
+Wait for the Bucket, Role and PodIdentityAssociation to report ACK.ResourceSynced=True and
+for the association to propagate. Then upgrade with cloud.aws.provisionOnly=false. Set
+bootstrap.runOnUpgrade=true on that upgrade if you want the Job to create the first tokens.
+{{- else }}
 seshi {{ .Chart.AppVersion }} is starting as {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
 
 {{- $hpa := .Values.api.autoscaling | default dict }}
 {{- if $hpa.enabled }}
-It runs {{ $hpa.minReplicas }}–{{ $hpa.maxReplicas }} autoscaled API pods (deploy/{{ include "seshi.fullname" . }}) and one worker pod (deploy/{{ include "seshi.suffixed" (dict "root" . "suffix" "worker") }}).
+It runs {{ $hpa.minReplicas }} to {{ $hpa.maxReplicas }} autoscaled API pods (deploy/{{ include "seshi.fullname" . }}) and one worker pod (deploy/{{ include "seshi.suffixed" (dict "root" . "suffix" "worker") }}).
 {{- else if gt (int .Values.api.replicas) 1 }}
 It runs {{ .Values.api.replicas }} API pods (deploy/{{ include "seshi.fullname" . }}) and one worker pod (deploy/{{ include "seshi.suffixed" (dict "root" . "suffix" "worker") }}).
 {{- end }}
@@ -11,7 +17,7 @@ In the cluster it answers at http://{{ include "seshi.fullname" . }}.{{ .Release
 {{- if .Values.ingress.enabled }}
 {{- range .Values.ingress.hosts }}
 {{- if .host }}
-Outside it: http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+Ingress URL http{{ if or $.Values.ingress.tls (include "seshi.albCertificate" $) }}s{{ end }}://{{ .host }}
 {{- end }}
 {{- end }}
 {{- else }}
@@ -20,7 +26,7 @@ From here: kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "sesh
 {{- $orgKey := dig "auth" "org_key" "enabled" true (.Values.config | default dict) }}
 {{- if and .Values.bootstrap.enabled (not (include "seshi.folderStore" .)) }}
 
-On first install, the {{ include "seshi.bootstrapStatusName" . }} Job saves the store's first admin token
+The {{ include "seshi.bootstrapStatusName" . }} Job saves the store's first admin token
 {{- if $orgKey }} and the org key{{ end }} in the Secret {{ include "seshi.bootstrapSecretName" . }}:
 
   kubectl -n {{ .Release.Namespace }} get secret {{ include "seshi.bootstrapSecretName" . }} -o jsonpath='{.data.admin-token}' | base64 -d
@@ -45,8 +51,16 @@ A second `admin init` exits 6: the store already has an admin.
 {{- $search := index (.Values.config | default dict) "search" | default dict }}
 {{- $searchEnabled := ternary true (index $search "enabled") (kindIs "invalid" (index $search "enabled")) }}
 {{- $searchBackend := toString (index $search "backend" | default "sqlite") }}
-{{- if and (not .Values.persistence.enabled) $searchEnabled (ne $searchBackend "lance") }}
+{{- if and (not (include "seshi.useDataClaim" .)) $searchEnabled (ne $searchBackend "lance") }}
 
-The search index is on an emptyDir: after each restart, search answers 503 index_building
-until it is rebuilt from the bucket.{{- if not (include "seshi.splitRoles" .) }} persistence.enabled keeps it.{{- end }}
+The search index is on an emptyDir. It rebuilds after each restart.
+{{- if eq (include "seshi.readinessPath" (dict "root" . "server" true)) "/readyz" }}
+API pods wait for the index before entering the Service.
+{{- else }}
+Search requests can return 503 index_building during the rebuild.
+{{- end }}
+{{- if not (include "seshi.splitRoles" .) }}
+Enable persistence to keep the index across pod replacements.
+{{- end }}
+{{- end }}
 {{- end }}
