@@ -3,7 +3,7 @@ name: seshi
 description: The seshi session store server, on Kubernetes.
 type: application
 # The chart's own version: bump it in every change to the chart (CI checks).
-version: 0.6.1
+version: 0.7.0
 # The seshi release the chart runs: the image tag unless image.tag or image.digest says otherwise.
 appVersion: "0.37.0"
 kubeVersion: ">=1.25.0-0"
