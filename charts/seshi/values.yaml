@@ -182,6 +182,9 @@ service:
   port: 7200
   # Controller class for a LoadBalancer Service. Kubernetes treats it as immutable once set.
   loadBalancerClass: ""
+  # Client CIDRs a LoadBalancer Service accepts, for example ["203.0.113.4/32"]. Empty allows
+  # every address. Used only when the Service is a LoadBalancer, including the aws-nlb preset.
+  loadBalancerSourceRanges: []
   # Service annotations. These override preset annotations.
   annotations: {}
 
@@ -331,7 +334,8 @@ cloud:
     # Keep old object versions.
     versioning: true
 
-# Optional defaults for a cloud load balancer. Choose aws-nlb, aws-alb, gke-ingress or gke-gateway.
+# Optional defaults for a cloud load balancer. Choose aws-nlb, aws-alb, gke-ingress or
+# gke-gateway, or leave it empty for none.
 loadBalancer:
   preset: ""
   # Request timeout for GKE or idle timeout for the ALB, in seconds.

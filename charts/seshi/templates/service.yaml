@@ -21,6 +21,12 @@ spec:
   {{- if and $nlb (not $instanceTargets) }}
   allocateLoadBalancerNodePorts: false
   {{- end }}
+  {{- if or $nlb (eq .Values.service.type "LoadBalancer") }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
   ports:
     - name: http
       port: {{ .Values.service.port }}

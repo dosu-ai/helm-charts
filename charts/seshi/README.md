@@ -374,6 +374,11 @@ do sleep 15; done
 kubectl -n seshi delete pod seshi-pod-identity-check
 ```
 
+An injected credential still depends on IAM trusting the role, which can take up to a minute
+longer. Until then, seshi and the bootstrap Job get `AccessDenied` from STS: seshi exits and
+Kubernetes restarts it, and the Job retries, so both recover without help. A few restarts in the
+first minute are expected.
+
 Then start seshi and bootstrap the first tokens in the same release:
 
 ```sh
@@ -788,6 +793,11 @@ defaults to 30 seconds and is configurable with `loadBalancer.connectionDraining
 Set the pod shutdown budget separately. Kubernetes treats an existing Service's
 `loadBalancerClass` as immutable once set. Plan for Service replacement when changing
 controllers.
+
+A LoadBalancer Service, including the `aws-nlb` preset, accepts every client address by
+default. Set `service.loadBalancerSourceRanges` to the CIDRs that may connect. The AWS Load
+Balancer Controller turns it into security group rules. A GKE Ingress or Gateway takes no source
+ranges, so restrict those with a Cloud Armor policy or an internal load balancer.
 
 #### An internal GKE Ingress
 

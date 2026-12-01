@@ -168,6 +168,11 @@ const REFUSED: { name: string; args: string[]; error: string }[] = [
     error: "shutdown_grace must be above 0",
   },
   {
+    name: "a source range that is not a CIDR",
+    args: [...S3, "--set", "service.loadBalancerSourceRanges={203.0.113.4}"],
+    error: "loadBalancerSourceRanges",
+  },
+  {
     name: "a load balancer class on a ClusterIP Service",
     args: [...S3, "--set", "service.loadBalancerClass=service.k8s.aws/nlb"],
     error: "requires service.type=LoadBalancer",
@@ -642,6 +647,7 @@ interface Manifest {
   spec?: PodSpec &
     Scaling & {
       loadBalancerClass?: string;
+      loadBalancerSourceRanges?: string[];
       template?: { spec?: PodSpec; metadata?: Metadata };
     };
 }
@@ -1044,12 +1050,17 @@ async function checkCloudStaging(): Promise<string[]> {
 async function checkProbeAndServiceOverrides(): Promise<string[]> {
   const base = ["helm", "template", RELEASE, CHART, ...S3];
   const [defaulted, overridden] = await Promise.all([
-    must(base, "single API pod readiness"),
+    must(
+      [...base, "--set", "service.loadBalancerSourceRanges={203.0.113.4/32}"],
+      "single API pod readiness, with source ranges on a ClusterIP Service",
+    ),
     must(
       [
         ...base,
         "--set",
         "probes.readinessPath=/healthz,service.type=LoadBalancer,service.loadBalancerClass=example.com/nlb,api.replicas=2",
+        "--set",
+        "service.loadBalancerSourceRanges={203.0.113.4/32,2001:db8::/48}",
       ],
       "readiness and LoadBalancer class overrides",
     ),
@@ -1066,6 +1077,13 @@ async function checkProbeAndServiceOverrides(): Promise<string[]> {
     find(manifests(overridden), "Service", RELEASE).spec?.loadBalancerClass !== "example.com/nlb"
   ) {
     throw new Error("the Service lost its custom loadBalancerClass");
+  }
+  const ranges = find(manifests(overridden), "Service", RELEASE).spec?.loadBalancerSourceRanges;
+  if (JSON.stringify(ranges) !== JSON.stringify(["203.0.113.4/32", "2001:db8::/48"])) {
+    throw new Error(`a LoadBalancer Service has source ranges ${JSON.stringify(ranges)}`);
+  }
+  if (find(manifests(defaulted), "Service", RELEASE).spec?.loadBalancerSourceRanges) {
+    throw new Error("a ClusterIP Service rendered loadBalancerSourceRanges");
   }
   return [defaulted, overridden];
 }
