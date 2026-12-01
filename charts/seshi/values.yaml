@@ -32,10 +32,10 @@ store:
   # This deployment's id, recorded in the bucket; seshi refuses a bucket marked for another.
   deploymentId: ""
   org: ""
-  # The bucket's keys. With neither existingSecret nor accessKeyId, an az:// or gs:// store uses
-  # the pod's own identity (AKS workload identity, GKE Workload Identity), set up with
-  # serviceAccount.annotations (README.md, "Buckets and keys"). seshi (as of 0.29.0) has no such path
-  # for s3:// and r2://: they need keys.
+  # The bucket's keys. With neither existingSecret nor accessKeyId, a store uses the pod's own
+  # identity (README.md, "Buckets and keys"): EKS Pod Identity for s3:// on AWS, AKS workload
+  # identity for az://, GKE Workload Identity for gs://. r2:// and an s3:// store on another
+  # endpoint need keys. seshi (as of 0.36.1) refuses IAM roles for service accounts (IRSA).
   credentials:
     # A Secret you made. When empty and accessKeyId is set, the chart makes one.
     existingSecret: ""
@@ -172,8 +172,9 @@ serviceAccount:
   # Defaults to the release's full name.
   name: ""
   # Workload identity goes here: iam.gke.io/gcp-service-account (GKE) or
-  # azure.workload.identity/client-id (AKS). The bootstrap Job runs as this service account too
-  # when the chart makes it (create: true), so `seshi admin init` reaches the bucket the same way.
+  # azure.workload.identity/client-id (AKS). EKS Pod Identity takes no annotation: associate the
+  # role with this account's name. The bootstrap Job runs as this service account too when the
+  # chart makes it (create: true), so `seshi admin init` reaches the bucket the same way.
   annotations: {}
 
 networkPolicy:
@@ -208,7 +209,7 @@ resources:
     memory: 256Mi
 
 # Seconds a stopping pod gets before Kubernetes kills it (null: 30). At least api.drainSeconds + 5,
-# since seshi 0.29.0 stops within 5 seconds of SIGTERM. For long uploads raise api.drainSeconds,
+# since seshi (as of 0.36.1) stops within 5 seconds of SIGTERM. For long uploads raise api.drainSeconds,
 # and this with it: raised alone, it gives a request no more time.
 terminationGracePeriodSeconds: 30
 

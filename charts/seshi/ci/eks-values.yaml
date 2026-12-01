@@ -1,0 +1,8 @@
+# Amazon S3 through EKS Pod Identity: no keys, the role is associated with the release's
+# ServiceAccount, which the bootstrap Job runs as too. The node's role is never used in its place.
+store:
+  url: s3://acme-sessions/seshi
+  region: us-east-1
+extraEnv:
+  - name: AWS_EC2_METADATA_DISABLED
+    value: "true"

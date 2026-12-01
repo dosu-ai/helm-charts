@@ -8,8 +8,8 @@ release the chart runs; the chart's own `version` moves on its own.
 ## Install
 
 seshi keeps sessions in a bucket ([server.md](https://github.com/dosu-ai/seshi/blob/main/docs/server.md#deploying)).
-Put the bucket's keys in a Secret (on Azure and Google Cloud, the pod's cloud identity also
-works, [below](#buckets-and-keys)), then install:
+Put the bucket's keys in a Secret (on EKS, AKS and GKE the pod's cloud identity also works,
+[below](#buckets-and-keys)), then install:
 
 ```sh
 kubectl create namespace seshi
@@ -182,19 +182,35 @@ otherwise. Admins make more tokens with `seshi tokens` or `POST /v1/tokens`. Wit
 seshi finds its way into the bucket the way each cloud's own tools do
 ([config.md](https://github.com/dosu-ai/seshi/blob/main/docs/config.md#store)). With
 `store.credentials.existingSecret`, the chart hands seshi the Secret's keys for the URL's
-scheme. Without a Secret, an Azure or Google Cloud store uses the pod's identity, which
-`serviceAccount.annotations` sets up:
+scheme. Without a Secret, a store on AWS, Azure or Google Cloud uses the pod's identity:
 
 | `store.url` | From `existingSecret` (`store.credentials.keys` names the keys) | Without a Secret |
 |---|---|---|
-| `s3://`, `r2://` | `access-key-id` and `secret-access-key` as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; `keys.sessionToken` adds `AWS_SESSION_TOKEN` | None: seshi reads only keys, not IRSA or EKS Pod Identity (as of 0.29.0) |
+| `s3://`, `r2://` | `access-key-id` and `secret-access-key` as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; `keys.sessionToken` adds `AWS_SESSION_TOKEN` | `s3://` on AWS's own endpoints: EKS Pod Identity, with an association between the role and the release's ServiceAccount, and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on the prefix and `s3:ListBucket` on the bucket. Not IAM roles for service accounts: seshi (as of 0.36.1) refuses to start on `AWS_WEB_IDENTITY_TOKEN_FILE` without keys. `r2://` and other endpoints need keys |
 | `az://` with `store.accountName` | `account-key` as `AZURE_STORAGE_KEY`, else `sas-token` as `AZURE_STORAGE_SAS_TOKEN`: whichever the Secret has | AKS workload identity: `azure.workload.identity/client-id` on the ServiceAccount, `azure.workload.identity/use: "true"` in `podLabels`, and **Storage Blob Data Contributor** on the container |
 | `gs://` | `service-account-key.json` mounted as the file `GOOGLE_APPLICATION_CREDENTIALS` names | GKE Workload Identity: `iam.gke.io/gcp-service-account` on the ServiceAccount, with **Storage Object User** on the bucket |
 
 The container (Azure) or bucket must exist; seshi does not create it. `store.credentials.accessKeyId`
 and `secretAccessKey` make the Secret for you, for `s3://` and `r2://` only.
 
+The association names the ServiceAccount the pods run as: `serviceAccount.name`, or the release's
+full name when that is empty (`seshi` for the install above). When the bucket is encrypted with a
+KMS key of your own (SSE-KMS), the role also needs `kms:GenerateDataKey` and `kms:Decrypt` on
+that key: seshi reads each object back after writing it there.
+
+An `s3://` store with no keys and no Pod Identity association asks the instance metadata service
+for the node's role, which every pod on the node shares. `AWS_EC2_METADATA_DISABLED: "true"` in
+`extraEnv` turns that off, so a missing association stops seshi instead.
+
 ```yaml
+# AWS, through EKS Pod Identity: associate the role with the release's ServiceAccount
+store:
+  url: s3://acme-sessions/seshi
+  region: us-east-1
+extraEnv:
+  - name: AWS_EC2_METADATA_DISABLED
+    value: "true"
+---
 # Azure, with a SAS token in the Secret seshi-azure
 store:
   url: az://sessions/seshi
@@ -290,7 +306,7 @@ checkpoints and deduplication tolerate a second worker for that long.
 
 - **API pods.** `deploy/<fullname>` runs `--roles api` behind the Service and upgrades one pod at
   a time (`RollingUpdate`, `maxUnavailable: 0`). They share nothing but the bucket. A stopping
-  API pod keeps serving for `api.drainSeconds` (5) before seshi gets SIGTERM, and seshi 0.29.0
+  API pod keeps serving for `api.drainSeconds` (5) before seshi gets SIGTERM, and seshi (as of 0.36.1)
   stops within 5 seconds of SIGTERM. A request has those two windows to finish, so for long
   uploads raise `api.drainSeconds`, and `terminationGracePeriodSeconds` (30) with it: the chart
   wants the grace period at least 5 seconds longer than the drain. Raising the grace period
@@ -417,6 +433,9 @@ config:
   (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`) if nodes
   enforce ephemeral-storage quotas. On write-heavy workloads with a short `search.interval`, lower
   `search.lance.optimize` (default `1h`) so uncompacted fragments do not pile up in the bucket.
+- **Upgrading from chart 0.3.0** (seshi 0.29.0) rebuilds the index: seshi 0.36.1 reads a newer
+  index format, so `GET /v1/search` answers `503 index_building` until the worker has read every
+  feed again. That took about 20 seconds for 2,500 sessions on kind, and takes longer with more.
 - **A `gs://` store on another endpoint** (`store.endpoint`, or `STORAGE_EMULATOR_HOST` in
   `extraEnv`) needs `config.search.lance.uri`, another bucket or a folder: LanceDB reaches only
   Google's own Cloud Storage. The chart refuses it without one.
