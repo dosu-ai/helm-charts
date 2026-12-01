@@ -168,6 +168,31 @@ const REFUSED: { name: string; args: string[]; error: string }[] = [
     error: "shutdown_grace must be above 0",
   },
   {
+    name: "a source range that is not a CIDR",
+    args: [...S3, "--set", "service.loadBalancerSourceRanges={203.0.113.4}"],
+    error: "loadBalancerSourceRanges",
+  },
+  {
+    name: "a source range with an IPv4 prefix over 32",
+    args: [...S3, "--set", "service.loadBalancerSourceRanges={203.0.113.4/33}"],
+    error: "loadBalancerSourceRanges",
+  },
+  {
+    name: "a source range with an IPv6 prefix over 128",
+    args: [...S3, "--set", "service.loadBalancerSourceRanges={2001:db8::/129}"],
+    error: "loadBalancerSourceRanges",
+  },
+  {
+    name: "a source range with octets over 255",
+    args: [...S3, "--set", "service.loadBalancerSourceRanges={999.999.999.999/24}"],
+    error: "loadBalancerSourceRanges",
+  },
+  {
+    name: "a source range with too many colons",
+    args: [...S3, "--set", "service.loadBalancerSourceRanges={::::/64}"],
+    error: "loadBalancerSourceRanges",
+  },
+  {
     name: "a load balancer class on a ClusterIP Service",
     args: [...S3, "--set", "service.loadBalancerClass=service.k8s.aws/nlb"],
     error: "requires service.type=LoadBalancer",
@@ -642,6 +667,7 @@ interface Manifest {
   spec?: PodSpec &
     Scaling & {
       loadBalancerClass?: string;
+      loadBalancerSourceRanges?: string[];
       template?: { spec?: PodSpec; metadata?: Metadata };
     };
 }
@@ -1044,12 +1070,17 @@ async function checkCloudStaging(): Promise<string[]> {
 async function checkProbeAndServiceOverrides(): Promise<string[]> {
   const base = ["helm", "template", RELEASE, CHART, ...S3];
   const [defaulted, overridden] = await Promise.all([
-    must(base, "single API pod readiness"),
+    must(
+      [...base, "--set", "service.loadBalancerSourceRanges={203.0.113.4/32}"],
+      "single API pod readiness, with source ranges on a ClusterIP Service",
+    ),
     must(
       [
         ...base,
         "--set",
         "probes.readinessPath=/healthz,service.type=LoadBalancer,service.loadBalancerClass=example.com/nlb,api.replicas=2",
+        "--set",
+        "service.loadBalancerSourceRanges={203.0.113.4/32,2001:db8::/48}",
       ],
       "readiness and LoadBalancer class overrides",
     ),
@@ -1066,6 +1097,13 @@ async function checkProbeAndServiceOverrides(): Promise<string[]> {
     find(manifests(overridden), "Service", RELEASE).spec?.loadBalancerClass !== "example.com/nlb"
   ) {
     throw new Error("the Service lost its custom loadBalancerClass");
+  }
+  const ranges = find(manifests(overridden), "Service", RELEASE).spec?.loadBalancerSourceRanges;
+  if (JSON.stringify(ranges) !== JSON.stringify(["203.0.113.4/32", "2001:db8::/48"])) {
+    throw new Error(`a LoadBalancer Service has source ranges ${JSON.stringify(ranges)}`);
+  }
+  if (find(manifests(defaulted), "Service", RELEASE).spec?.loadBalancerSourceRanges) {
+    throw new Error("a ClusterIP Service rendered loadBalancerSourceRanges");
   }
   return [defaulted, overridden];
 }
@@ -1235,6 +1273,18 @@ async function checkRenders(): Promise<string[]> {
 
 /** NOTES.txt for each search setting: whether it warns that the index is on an emptyDir. */
 const NOTES: { name: string; args: string[]; warns: boolean; says?: string }[] = [
+  {
+    name: "a digest-pinned image",
+    args: ["--set", `image.digest=sha256:${"0".repeat(64)}`],
+    warns: true,
+    says: `ghcr.io/dosu-ai/seshi@sha256:${"0".repeat(64)} is starting`,
+  },
+  {
+    name: "a tagged image",
+    args: ["--set", "image.tag=0.39.0"],
+    warns: true,
+    says: "ghcr.io/dosu-ai/seshi:0.39.0 is starting",
+  },
   { name: "config.search null", args: ["--set", "config.search=null"], warns: true },
   { name: "search turned off", args: ["--set", "config.search.enabled=false"], warns: false },
   { name: "the LanceDB index", args: ["--set", "config.search.backend=lance"], warns: false },
