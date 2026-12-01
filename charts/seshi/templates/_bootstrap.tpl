@@ -120,17 +120,19 @@ echo "store $(cat /work/store-id): $url"
 {{/* Before anything is recorded: can seshi read the bucket? A wrong key, a role not attached yet
 or an endpoint out of reach stops the Job here, where a retry costs nothing: the status ConfigMap
 does not say `minting` yet, so no later run takes this one for a mint that was lost.
-`seshi workers status` opens the bucket as `seshi admin init` will, and writes nothing. Only a
-failure to read stops the step. A bucket with no seshi in it yet, which the command also
-refuses, is what a first install looks like. */}}
+`seshi workers status` opens the bucket as `seshi admin init` will, and writes nothing. It exits
+0 when it has read the bucket, and 8 when it has and something about the workers wants
+attention, which is not this step's business. It also refuses a bucket with no seshi in it yet,
+which is what a first install can look like and is no failure to reach it. Should a later seshi
+word that refusal differently, the step fails until the server pod has started and left its
+marker in the bucket, then passes. */}}
 {{- define "seshi.bootstrapReach" -}}
 set -u
-seshi workers status --json --set "store.url=$STORE_URL" >/work/reach.txt 2>&1 && exit 0
-if grep -q 'cannot read ' /work/reach.txt; then
-  cat /work/reach.txt >&2
-  exit 1
-fi
-exit 0
+seshi workers status --json --set "store.url=$STORE_URL" >/work/reach.txt 2>&1
+case "$?" in 0 | 8) exit 0 ;; esac
+grep -q 'no seshi deployment at ' /work/reach.txt && exit 0
+cat /work/reach.txt >&2
+exit 1
 {{- end }}
 
 {{/* Shell functions the curl steps share. */}}

@@ -118,8 +118,9 @@ admin password the same way. The Job has five steps:
 
 1. **store** asks seshi which store the config and the pod's environment pick, and takes a
    fingerprint of it. The Secret records it as `seshi.dosu.ai/store`.
-2. **reach** asks seshi to read the bucket. A wrong key, a role not attached yet or an endpoint
-   out of reach stops the Job here, before anything is recorded.
+2. **reach** asks seshi to read the bucket. A wrong or missing key, a role not attached yet or
+   an endpoint out of reach stops the Job here, before anything is recorded. An empty bucket
+   passes.
 3. **check** reads the Secret. If it already holds this store's tokens, the Job is done. If it
    holds another store's, the Job stops before making any: move the Secret aside, or set
    `bootstrap.secretName`. Otherwise it records `minting` in the ConfigMap `<fullname>-bootstrap`.
