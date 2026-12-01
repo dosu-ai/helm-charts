@@ -96,10 +96,13 @@ readiness uses `/healthz` so uploads and reads stay available during the build. 
 `probes.readinessPath` to choose a different path. The existing `probes.readiness.httpGet.path`
 override takes precedence, and NOTES.txt reports the path the pods end up with.
 
-seshi serves `/readyz` from 0.37.0. When `image.tag` pins an older release, split API pods
-check `/healthz` instead, and the chart refuses a `/readyz` you set yourself. A digest, or a tag
-that is not a version, counts as 0.37.0 or later. If an older release is behind it, set
-`probes.readinessPath=/healthz`.
+seshi serves `/readyz` and reads `server.shutdown_grace` from 0.37.0. When `image.tag` pins an
+older release, split API pods check `/healthz` instead, the chart leaves out the
+`server.shutdown_grace` flag, and it refuses a `/readyz` you set yourself. The chart judges an
+explicit `image.tag` that is a valid version even when you also set `image.digest`. A digest with
+no tag, or a tag that is not a valid version, counts as 0.37.0 or later. An older release fails
+to start with that flag, so when you pin an older release by digest, also set `image.tag` to its
+version.
 
 ### Secrets
 

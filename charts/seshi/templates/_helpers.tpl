@@ -123,6 +123,13 @@ app.kubernetes.io/component: server
 {{- /* Settings the chart's own checks read. A SESHI_* variable would change them after the
 checks ran, so they come from the values alone. */}}
 {{- $reserved := dict "SESHI_SEARCH__BACKEND" "config.search.backend" "SESHI_SEARCH__LANCE__URI" "config.search.lance.uri" "SESHI_SEARCH__LANCE__ENDPOINT" "config.search.lance.endpoint" "SESHI_STORE__ENDPOINT" "store.endpoint" "SESHI_SERVER__SHUTDOWN_GRACE" "config.server.shutdown_grace" }}
+{{- $cloud := .Values.cloud | default dict }}
+{{- if ($cloud.aws | default dict).enabled }}
+{{- $_ := set $reserved "S3_ENDPOINT" "store.endpoint (managed AWS uses the AWS endpoint and Pod Identity)" }}
+{{- end }}
+{{- if ($cloud.gcp | default dict).enabled }}
+{{- $_ := set $reserved "STORAGE_EMULATOR_HOST" "store.endpoint (managed GCP uses Cloud Storage and Workload Identity)" }}
+{{- end }}
 {{- range .Values.extraEnv }}
 {{- $value := get $reserved (upper (toString .name)) }}
 {{- if $value }}
@@ -454,11 +461,13 @@ release upgraded from chart 0.2.0 with --reuse-values. */}}
 {{- end }}
 
 {{/* "true" when the image is a seshi release before 0.37.0, which has no /readyz and no
-server.shutdown_grace. A digest, or a tag that is not a version, cannot be judged, so it
-counts as current. */}}
+server.shutdown_grace. An explicit image.tag that is a valid SemVer version is judged, even
+with a digest. A digest with no tag, or a tag that is not a valid version, cannot be judged, so
+it counts as current. */}}
 {{- define "seshi.imageBefore037" -}}
 {{- $tag := include "seshi.imageTag" . }}
-{{- if and (not .Values.image.digest) (regexMatch `^v?[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$` $tag) (semverCompare "<0.37.0-0" $tag) }}true{{ end }}
+{{- $semver := `^v?(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)([.](0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?([+][0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$` }}
+{{- if and (or (not .Values.image.digest) .Values.image.tag) (regexMatch $semver $tag) (semverCompare "<0.37.0-0" $tag) }}true{{ end }}
 {{- end }}
 
 {{/* The readiness path before probes.readiness is merged over it. Takes (dict "root" $

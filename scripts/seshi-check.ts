@@ -114,6 +114,22 @@ const REFUSED: { name: string; args: string[]; error: string }[] = [
     error: "config.server.shutdown_grace is a seshi 0.37.0 setting",
   },
   {
+    name: "S3_ENDPOINT in managed AWS",
+    args: [...ACK, "--set", "extraEnv[0].name=S3_ENDPOINT,extraEnv[0].value=http://rustfs:9000"],
+    error: "extraEnv: S3_ENDPOINT would change store.endpoint",
+  },
+  {
+    name: "STORAGE_EMULATOR_HOST in managed GCP",
+    args: [
+      "-f",
+      join(CI_VALUES, "gke-ingress-values.yaml"),
+      ...apiFlags([...KCC_APIS, "cloud.google.com/v1"]),
+      "--set",
+      "extraEnv[0].name=STORAGE_EMULATOR_HOST,extraEnv[0].value=http://gcs:4443",
+    ],
+    error: "extraEnv: STORAGE_EMULATOR_HOST would change store.endpoint",
+  },
+  {
     name: "a dotted bucket name in managed AWS",
     args: [...ACK, "--set", "store.url=s3://example.seshi.sessions/production"],
     error: "has a dot",
@@ -961,10 +977,12 @@ async function checkImageVersions(): Promise<string[]> {
     { set: ["--set", "image.tag=v0.36.1-rc.1"], current: false },
     { set: ["--set", "image.tag=0.37.0-rc.1"], current: true },
     { set: ["--set", "image.tag=latest"], current: true },
+    { set: ["--set", "image.tag=0.37.0-rc.01"], current: true },
     {
       set: ["--set", "image.tag=0.36.1", "--set", `image.digest=sha256:${"0".repeat(64)}`],
-      current: true,
+      current: false,
     },
+    { set: ["--set", `image.digest=sha256:${"0".repeat(64)}`], current: true },
   ];
   return mapLimit(cases, CONCURRENCY, async ({ set, current }) => {
     const what = `split roles with ${set.join(" ") || "the default image"}`;
