@@ -86,6 +86,29 @@ app.kubernetes.io/component: server
 {{/* Where a gs:// bucket's service account key is mounted. */}}
 {{- define "seshi.gcsKeyDir" -}}/var/run/secrets/seshi/gcs{{- end }}
 
+{{/* Where an EKS Pod Identity token is mounted (the EKS webhook's exact volume name and path,
+so pods admitted after the PodIdentityAssociation propagates never collide with webhook injection). */}}
+{{- define "seshi.podIdentityDir" -}}/var/run/secrets/pods.eks.amazonaws.com/serviceaccount{{- end }}
+{{- define "seshi.podIdentityTokenName" -}}eks-pod-identity-token{{- end }}
+
+{{/* EKS Pod Identity IP family ("ipv4" or "ipv6"), or "" when explicit projection is off.
+cloud.aws.enabled enables it automatically ("ipv4" unless store.credentials.podIdentity is "ipv6"). */}}
+{{- define "seshi.podIdentity" -}}
+{{- $aws := (.Values.cloud | default dict).aws | default dict }}
+{{- $pi := ((.Values.store | default dict).credentials | default dict).podIdentity | default "" }}
+{{- if $pi }}
+{{- $pi }}
+{{- else if $aws.enabled }}ipv4
+{{- end }}
+{{- end }}
+
+{{- define "seshi.podIdentityURI" -}}
+{{- $family := include "seshi.podIdentity" . }}
+{{- if eq $family "ipv6" }}http://[fd00:ec2::23]/v1/credentials
+{{- else if eq $family "ipv4" }}http://169.254.170.23/v1/credentials
+{{- end }}
+{{- end }}
+
 {{- define "seshi.dataClaimName" -}}
 {{- default (include "seshi.suffixed" (dict "root" . "suffix" "data")) .Values.persistence.existingClaim }}
 {{- end }}
@@ -124,16 +147,35 @@ app.kubernetes.io/component: server
 checks ran, so they come from the values alone. */}}
 {{- $reserved := dict "SESHI_SEARCH__BACKEND" "config.search.backend" "SESHI_SEARCH__LANCE__URI" "config.search.lance.uri" "SESHI_SEARCH__LANCE__ENDPOINT" "config.search.lance.endpoint" "SESHI_STORE__ENDPOINT" "store.endpoint" "SESHI_SERVER__SHUTDOWN_GRACE" "config.server.shutdown_grace" }}
 {{- $cloud := .Values.cloud | default dict }}
-{{- if ($cloud.aws | default dict).enabled }}
-{{- $_ := set $reserved "S3_ENDPOINT" "store.endpoint (managed AWS uses the AWS endpoint and Pod Identity)" }}
+{{- $podIdentity := include "seshi.podIdentity" . }}
+{{- $forbiddenEnv := dict "STORE_URL" "is reserved for the chart's init scripts" "STORE_WAIT_SECONDS" "is reserved for the chart's init scripts" "BOOTSTRAP_OWNER" "is reserved for the chart's init scripts" }}
+{{- if $podIdentity }}
+{{- $_ := set $reserved "SESHI_STORE__REGION" "store.region" }}
+{{- range list "S3_ENDPOINT" "AWS_ENDPOINT" "AWS_ENDPOINT_URL" "AWS_ENDPOINT_URL_S3" }}
+{{- $_ := set $reserved . "store.endpoint (EKS Pod Identity uses AWS S3)" }}
+{{- end }}
+{{- range list "AWS_CONTAINER_CREDENTIALS_FULL_URI" "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE" "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" "AWS_CONTAINER_AUTHORIZATION_TOKEN" "AWS_EC2_METADATA_DISABLED" }}
+{{- $_ := set $forbiddenEnv . "is managed by the chart when EKS Pod Identity is enabled" }}
+{{- end }}
+{{- range list "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" "AWS_SESSION_TOKEN" "S3_ACCESS_KEY_ID" "S3_SECRET_ACCESS_KEY" "S3_SESSION_TOKEN" "AWS_WEB_IDENTITY_TOKEN_FILE" "AWS_ROLE_ARN" "AWS_PROFILE" "AWS_DEFAULT_PROFILE" "AWS_SHARED_CREDENTIALS_FILE" "AWS_CONFIG_FILE" }}
+{{- $_ := set $forbiddenEnv . "cannot be set when EKS Pod Identity is enabled" }}
+{{- end }}
 {{- end }}
 {{- if ($cloud.gcp | default dict).enabled }}
 {{- $_ := set $reserved "STORAGE_EMULATOR_HOST" "store.endpoint (managed GCP uses Cloud Storage and Workload Identity)" }}
 {{- end }}
 {{- range .Values.extraEnv }}
-{{- $value := get $reserved (upper (toString .name)) }}
+{{- $envName := upper (toString .name) }}
+{{- $value := get $reserved $envName }}
 {{- if $value }}
 {{- fail (printf "extraEnv: %s would change %s after the chart checked it; set %s in the values instead" .name $value $value) }}
+{{- end }}
+{{- $reason := get $forbiddenEnv $envName }}
+{{- if $reason }}
+{{- fail (printf "extraEnv: %s %s; remove it from extraEnv" .name $reason) }}
+{{- end }}
+{{- if and $podIdentity (hasPrefix "SESHI_STORE__CREDENTIALS__" $envName) }}
+{{- fail (printf "extraEnv: %s cannot be set when EKS Pod Identity is enabled; remove it from extraEnv" .name) }}
 {{- end }}
 {{- end }}
 {{- $tag := include "seshi.imageTag" . }}
@@ -349,16 +391,13 @@ and the chart's packs set by the chart. */}}
 - name: GOOGLE_APPLICATION_CREDENTIALS
   value: {{ include "seshi.gcsKeyDir" . }}/key.json
 {{- end }}
-{{- $aws := (.Values.cloud | default dict).aws | default dict }}
-{{- if $aws.enabled }}
-{{- $metadataDisabled := false }}
-{{- range .Values.extraEnv }}
-{{- if eq .name "AWS_EC2_METADATA_DISABLED" }}{{ $metadataDisabled = true }}{{ end }}
-{{- end }}
-{{- if not $metadataDisabled }}
+{{- if include "seshi.podIdentity" . }}
+- name: AWS_CONTAINER_CREDENTIALS_FULL_URI
+  value: {{ include "seshi.podIdentityURI" . | quote }}
+- name: AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
+  value: {{ printf "%s/%s" (include "seshi.podIdentityDir" .) (include "seshi.podIdentityTokenName" .) | quote }}
 - name: AWS_EC2_METADATA_DISABLED
   value: "true"
-{{- end }}
 {{- end }}
 {{- with .Values.extraEnv }}
 {{ toYaml . }}
@@ -383,8 +422,8 @@ and the chart's packs set by the chart. */}}
       {{- end }}
 {{- end }}
 
-{{/* The volume holding a gs:// bucket's service account key, when there is one; and where the
-seshi containers mount it. */}}
+{{/* Store identity volumes (a gs:// bucket's service account key, or an EKS Pod Identity
+projected token), and where the seshi containers mount them. */}}
 {{- define "seshi.storeVolumes" -}}
 {{- $secret := include "seshi.storeSecretName" . }}
 {{- if and $secret (eq (include "seshi.storeScheme" .) "gs") }}
@@ -396,12 +435,27 @@ seshi containers mount it. */}}
       - key: {{ .Values.store.credentials.keys.serviceAccountKey | quote }}
         path: key.json
 {{- end }}
+{{- if include "seshi.podIdentity" . }}
+- name: {{ include "seshi.podIdentityTokenName" . }}
+  projected:
+    sources:
+      - serviceAccountToken:
+          audience: pods.eks.amazonaws.com
+          expirationSeconds: 86400
+          path: {{ include "seshi.podIdentityTokenName" . }}
+{{- end }}
 {{- end }}
 
 {{- define "seshi.storeVolumeMounts" -}}
-{{- if include "seshi.storeVolumes" . }}
+{{- $secret := include "seshi.storeSecretName" . }}
+{{- if and $secret (eq (include "seshi.storeScheme" .) "gs") }}
 - name: store-key
   mountPath: {{ include "seshi.gcsKeyDir" . }}
+  readOnly: true
+{{- end }}
+{{- if include "seshi.podIdentity" . }}
+- name: {{ include "seshi.podIdentityTokenName" . }}
+  mountPath: {{ include "seshi.podIdentityDir" . }}
   readOnly: true
 {{- end }}
 {{- end }}

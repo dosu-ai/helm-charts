@@ -1,4 +1,3 @@
-{{- if not (include "seshi.provisionOnly" .) }}
 {{- $pdb := .Values.podDisruptionBudget | default dict }}
 {{- if $pdb.enabled }}
 apiVersion: policy/v1
@@ -17,5 +16,4 @@ spec:
   selector:
     matchLabels:
       {{- include "seshi.selectorLabels" . | nindent 6 }}
-{{- end }}
 {{- end }}

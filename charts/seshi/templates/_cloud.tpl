@@ -4,11 +4,6 @@
 {{- end }}
 {{- end }}
 
-{{- define "seshi.provisionOnly" -}}
-{{- $aws := (.Values.cloud | default dict).aws | default dict }}
-{{- if and $aws.enabled $aws.provisionOnly }}true{{ end }}
-{{- end }}
-
 {{- define "seshi.gcpAccount" -}}
 {{- printf "seshi-%s" (printf "%s/%s/%s" .Release.Namespace .Release.Name (include "seshi.serviceAccountName" .) | sha256sum | trunc 20) }}
 {{- end }}
@@ -17,14 +12,12 @@
 {{- $cloud := .Values.cloud | default dict }}
 {{- $aws := $cloud.aws | default dict }}
 {{- $gcp := $cloud.gcp | default dict }}
+{{- $credentials := .Values.store.credentials | default dict }}
+{{- $podIdentity := include "seshi.podIdentity" . }}
 {{- if and $aws.enabled $gcp.enabled }}
 {{- fail "enable only one of cloud.aws and cloud.gcp" }}
 {{- end }}
-{{- if and $aws.provisionOnly (not $aws.enabled) }}
-{{- fail "cloud.aws.provisionOnly needs cloud.aws.enabled" }}
-{{- end }}
 {{- if or $aws.enabled $gcp.enabled }}
-{{- $credentials := .Values.store.credentials }}
 {{- if or $credentials.existingSecret $credentials.accessKeyId $credentials.secretAccessKey }}
 {{- fail "the chart-managed cloud store uses workload identity; remove store.credentials keys and existingSecret" }}
 {{- end }}
@@ -39,9 +32,6 @@
 {{- $bucket := include "seshi.bucket" .Values.store.url }}
 {{- if contains "." $bucket }}
 {{- fail (printf "cloud.aws.enabled: the bucket name %s has a dot. seshi reaches S3 over virtual-hosted HTTPS, and AWS's certificate does not cover dotted bucket names: choose a name without dots" $bucket) }}
-{{- end }}
-{{- if hasKey (.Values.serviceAccount.annotations | default dict) "eks.amazonaws.com/role-arn" }}
-{{- fail "cloud.aws.enabled uses EKS Pod Identity: remove the IRSA annotation eks.amazonaws.com/role-arn from serviceAccount.annotations, because seshi 0.37.0 does not start with both" }}
 {{- end }}
 {{- $search := (.Values.config | default dict).search | default dict }}
 {{- $lance := $search.lance | default dict }}
@@ -59,15 +49,62 @@
 {{- if hasPrefix "cn-" $region }}
 {{- fail "seshi 0.37.0 does not derive S3 endpoints for AWS China regions" }}
 {{- end }}
-{{- range .Values.extraEnv }}
-{{- if and (eq .name "AWS_EC2_METADATA_DISABLED") (ne .value "true") }}
-{{- fail "the chart-managed AWS store requires AWS_EC2_METADATA_DISABLED=true" }}
-{{- end }}
-{{- end }}
 {{- $_ := required "cloud.aws.enabled needs cloud.aws.clusterName" $aws.clusterName }}
 {{- $_ := required "cloud.aws.enabled needs cloud.aws.accountId" $aws.accountId }}
 {{- range $api := list "s3.services.k8s.aws/v1alpha1" "iam.services.k8s.aws/v1alpha1" "eks.services.k8s.aws/v1alpha1" }}
 {{- include "seshi.requireAPI" (dict "root" $ "api" $api "feature" "cloud.aws.enabled" "controller" "ACK") }}
+{{- end }}
+{{- end }}
+{{- if $podIdentity }}
+{{- if not (has $podIdentity (list "ipv4" "ipv6")) }}
+{{- fail (printf "store.credentials.podIdentity must be ipv4, ipv6, or empty (got %s)" $podIdentity) }}
+{{- end }}
+{{- if $gcp.enabled }}
+{{- fail "store.credentials.podIdentity cannot be combined with cloud.gcp.enabled" }}
+{{- end }}
+{{- if ne (include "seshi.storeScheme" .) "s3" }}
+{{- fail "store.credentials.podIdentity requires an s3:// store.url" }}
+{{- end }}
+{{- if and .Values.store.endpoint (not (regexMatch `^https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.amazonaws\.com(:[0-9]+)?/?$` .Values.store.endpoint)) }}
+{{- fail "store.credentials.podIdentity requires an AWS S3 endpoint (https://*.amazonaws.com) or an empty store.endpoint" }}
+{{- end }}
+{{- if not .Values.store.region }}
+{{- fail "store.credentials.podIdentity requires store.region" }}
+{{- end }}
+{{- if or $credentials.existingSecret $credentials.accessKeyId $credentials.secretAccessKey }}
+{{- fail "store.credentials.podIdentity cannot be combined with store.credentials keys or existingSecret" }}
+{{- end }}
+{{- if hasKey (.Values.serviceAccount.annotations | default dict) "eks.amazonaws.com/role-arn" }}
+{{- fail "EKS Pod Identity cannot be combined with IRSA: remove the IRSA annotation eks.amazonaws.com/role-arn from serviceAccount.annotations" }}
+{{- end }}
+{{- if and (not .Values.serviceAccount.create) .Values.bootstrap.enabled }}
+{{- fail "store.credentials.podIdentity with serviceAccount.create=false cannot run the bootstrap Job (the Job uses its own ServiceAccount, which has no Pod Identity association): set serviceAccount.create=true, or set bootstrap.enabled=false and run seshi admin init in the server pod" }}
+{{- end }}
+{{- if hasKey (.Values.podAnnotations | default dict) "eks.amazonaws.com/skip-containers" }}
+{{- fail "podAnnotations cannot set eks.amazonaws.com/skip-containers when EKS Pod Identity is enabled; the chart manages it" }}
+{{- end }}
+{{- $tokenName := include "seshi.podIdentityTokenName" . }}
+{{- $tokenDir := include "seshi.podIdentityDir" . }}
+{{- $tokenDirAlt := trimPrefix "/var" $tokenDir }}
+{{- range .Values.extraVolumes }}
+{{- if eq (toString (get . "name")) $tokenName }}
+{{- fail (printf "extraVolumes cannot define volume %s when EKS Pod Identity is enabled; the chart mounts it" $tokenName) }}
+{{- end }}
+{{- end }}
+{{- range .Values.extraVolumeMounts }}
+{{- $mp := clean (toString (get . "mountPath")) }}
+{{- if or (eq (toString (get . "name")) $tokenName) (eq $mp $tokenDir) (hasPrefix (printf "%s/" $tokenDir) $mp) (eq $mp $tokenDirAlt) (hasPrefix (printf "%s/" $tokenDirAlt) $mp) }}
+{{- fail (printf "extraVolumeMounts cannot use name %s or mountPath under %s when EKS Pod Identity is enabled; the chart mounts it" $tokenName $tokenDir) }}
+{{- end }}
+{{- end }}
+{{- range $i, $ec := .Values.extraContainers }}
+{{- $label := default (printf "#%d" $i) (get $ec "name") }}
+{{- range (get $ec "volumeMounts" | default list) }}
+{{- $mp := clean (toString (get . "mountPath")) }}
+{{- if or (eq (toString (get . "name")) $tokenName) (eq $mp $tokenDir) (hasPrefix (printf "%s/" $tokenDir) $mp) (eq $mp $tokenDirAlt) (hasPrefix (printf "%s/" $tokenDirAlt) $mp) }}
+{{- fail (printf "extraContainers[%s] cannot mount %s or a path under %s when EKS Pod Identity is enabled" $label $tokenName $tokenDir) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if $gcp.enabled }}

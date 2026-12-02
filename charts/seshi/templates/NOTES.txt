@@ -1,12 +1,12 @@
-{{- if include "seshi.provisionOnly" . }}
-The release has created the ACK resources for {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
-Wait for the Bucket, Role and PodIdentityAssociation to report ACK.ResourceSynced=True. Then
-wait until a new pod as the ServiceAccount {{ include "seshi.serviceAccountName" . }} gets AWS_CONTAINER_CREDENTIALS_FULL_URI
-(README.md, "EKS with ACK"), because ResourceSynced does not mean EKS injects credentials yet.
-Then upgrade with cloud.aws.provisionOnly=false. Set bootstrap.runOnUpgrade=true on that
-upgrade if you want the Job to create the first tokens.
-{{- else }}
 {{ include "seshi.image" . }} is starting as {{ include "seshi.fullname" . }} in {{ .Release.Namespace }}.
+{{- if ((.Values.cloud | default dict).aws | default dict).enabled }}
+
+ACK is provisioning the S3 bucket, IAM role and Pod Identity association for {{ include "seshi.fullname" . }}
+using EKS Pod Identity ({{ include "seshi.podIdentity" . }}){{ if eq (include "seshi.podIdentity" .) "ipv4" }}; set store.credentials.podIdentity=ipv6 on IPv6 clusters{{ end }}.
+The server and bootstrap pods wait for credentials and IAM to propagate. Watch ACK progress with:
+
+  kubectl -n {{ .Release.Namespace }} get buckets.s3.services.k8s.aws,roles.iam.services.k8s.aws,podidentityassociations.eks.services.k8s.aws {{ include "seshi.fullname" . }}
+{{- end }}
 
 {{- $hpa := .Values.api.autoscaling | default dict }}
 {{- if $hpa.enabled }}
@@ -63,6 +63,5 @@ Search requests can return 503 index_building during the rebuild.
 {{- end }}
 {{- if not (include "seshi.splitRoles" .) }}
 Enable persistence to keep the index across pod replacements.
-{{- end }}
 {{- end }}
 {{- end }}

@@ -62,6 +62,7 @@ passes through and seshi checks when it starts. The ones most installs set:
 | `store.url` | `[store] url`. Required. `s3://bucket/prefix`, `r2://bucket/prefix`, `az://container/prefix`, `gs://bucket/prefix`, or `file:///data/store` with `persistence.enabled` |
 | `store.region`, `store.endpoint`, `store.accountId`, `store.accountName`, `store.deploymentId`, `store.org` | The rest of `[store]` ([config.md](https://github.com/dosu-ai/seshi/blob/main/docs/config.md)) |
 | `store.credentials.existingSecret` | A Secret with the bucket's keys ([below](#buckets-and-keys)). `store.credentials.keys` names its keys |
+| `store.credentials.podIdentity` | EKS Pod Identity IP family (`ipv4` or `ipv6`), projecting credentials directly into the pods ([below](#buckets-and-keys)). Enabled automatically by `cloud.aws.enabled` |
 | `serviceAccount.annotations`, `podLabels` | Workload identity, in place of keys ([below](#buckets-and-keys)) |
 | `config` | The rest of `seshi.toml`, written as YAML: `auth`, `filter`, `limits`, `redaction`, `review`, `sources`, `search`, `worker`, `capture` and the others in [config.md](https://github.com/dosu-ai/seshi/blob/main/docs/config.md) |
 | `dropIns` | Files for `seshi.d/`, by name ([below](#drop-ins-and-rule-packs)) |
@@ -145,7 +146,8 @@ admin password the same way. The Job has five steps:
    fingerprint of it. The Secret records it as `seshi.dosu.ai/store`.
 2. **reach** asks seshi to read the bucket. A wrong or missing key, a role not attached yet or
    an endpoint out of reach stops the Job here, before anything is recorded. An empty bucket
-   passes.
+   passes. With EKS Pod Identity enabled, it retries transient store errors every 5 seconds for up
+   to 210 seconds per attempt while EKS Pod Identity and IAM propagate.
 3. **check** reads the Secret. If it already holds this store's tokens, the Job is done. If it
    holds another store's, the Job stops before making any: move the Secret aside, or set
    `bootstrap.secretName`. Otherwise it records `minting` in the ConfigMap `<fullname>-bootstrap`.
@@ -171,10 +173,9 @@ failure, or the Job giving up after its retries) loses them with it; the next ru
   `seshi.dosu.ai/bootstrap: admin-token-lost`, and the Job refuses it on every later install.
   The log then gives `seshi admin init --force` and the `kubectl annotate` command that clears
   the note, after which the Secret counts as this store's.
-- **Not on upgrade, by default.** The Job runs after `helm install`. With
-  `bootstrap.runOnUpgrade=true` it also runs after each `helm upgrade` that sets it, which is
-  how the staged EKS install makes its tokens. Without it, turning `bootstrap.enabled` on later
-  does nothing, so run `seshi admin init` in the server pod instead.
+- **Install only.** The Job runs after `helm install`. If the install times out before the Job
+  finishes, or if you turn `bootstrap.enabled` on later, run `seshi admin init` in the server pod
+  instead.
 - **Not for a folder store.** The server pod holds the claim, so make the tokens there.
 
 The Job runs as the ServiceAccount the chart makes for the server (`serviceAccount.create`, the
@@ -227,7 +228,8 @@ spec:
     # The Kubernetes API server, from `kubectl get endpoints kubernetes -n default`.
     - to: [{ ipBlock: { cidr: 10.0.0.10/32 } }]
       ports: [{ port: 443, protocol: TCP }]
-    # Add the rules from networkPolicy.egress for the bucket and workload identity.
+    # Add the rules from networkPolicy.egress for the bucket and workload identity
+    # (for EKS Pod Identity, allow 169.254.170.23/32 or fd00:ec2::23/128 on TCP 80).
 ```
 
 `bootstrap.enabled: false` skips all of it. Then run `seshi admin init` yourself:
@@ -262,17 +264,23 @@ KMS key of your own (SSE-KMS), the role also needs `kms:GenerateDataKey` and `km
 that key: seshi reads each object back after writing it there.
 
 An `s3://` store with no keys and no Pod Identity association asks the instance metadata service
-for the node's role, which every pod on the node shares. `AWS_EC2_METADATA_DISABLED: "true"` in
-`extraEnv` turns that off, so a missing association stops seshi instead.
+for the node's role, which every pod on the node shares. Set `store.credentials.podIdentity: ipv4`
+(or `ipv6` on an IPv6 cluster) for EKS Pod Identity: the chart projects the
+`pods.eks.amazonaws.com` token and sets `AWS_CONTAINER_CREDENTIALS_FULL_URI`,
+`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` and `AWS_EC2_METADATA_DISABLED=true` directly in the
+seshi containers, and waits for the store to become reachable before starting `seshi serve`. That
+keeps pods from falling back to the node role and works even when pods are admitted before the
+`PodIdentityAssociation` finishes propagating. With a pre-existing ServiceAccount
+(`serviceAccount.create: false`), also set `bootstrap.enabled: false` and run `seshi admin init`
+in the server pod, because the bootstrap Job runs under its own ServiceAccount.
 
 ```yaml
 # AWS, through EKS Pod Identity: associate the role with the release's ServiceAccount
 store:
   url: s3://acme-sessions/seshi
   region: us-east-1
-extraEnv:
-  - name: AWS_EC2_METADATA_DISABLED
-    value: "true"
+  credentials:
+    podIdentity: ipv4
 ---
 # Azure, with a SAS token in the Secret seshi-azure
 store:
@@ -325,126 +333,49 @@ cloud:
     accountId: "123456789012"
 ```
 
-First create the resources with seshi pods and bootstrap paused:
+Install in one step, allowing time for ACK and IAM propagation:
 
 ```sh
-chart=oci://ghcr.io/dosu-ai/charts/seshi
-helm install seshi "$chart" -n seshi --create-namespace -f eks.yaml \
-  --set cloud.aws.provisionOnly=true
-for resource in buckets.s3.services.k8s.aws roles.iam.services.k8s.aws \
-  podidentityassociations.eks.services.k8s.aws; do
-  kubectl -n seshi wait --for=condition=ACK.ResourceSynced=True \
-    "$resource/seshi" --timeout=5m || exit
-done
+helm install seshi oci://ghcr.io/dosu-ai/charts/seshi -n seshi --create-namespace \
+  -f eks.yaml --wait --timeout 10m
 ```
 
-`ACK.ResourceSynced=True` means AWS accepted the association. EKS may still create pods
-without its credentials for a while. Before the next step, create a throwaway pod as the seshi
-ServiceAccount until EKS adds `AWS_CONTAINER_CREDENTIALS_FULL_URI` to its spec:
+The chart projects the `pods.eks.amazonaws.com` service account token and Pod Identity variables
+(`AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` and
+`AWS_EC2_METADATA_DISABLED=true`) directly into the `seshi` containers, using the EKS webhook's
+volume name and mount path (`eks-pod-identity-token` at
+`/var/run/secrets/pods.eks.amazonaws.com/serviceaccount`) and setting
+`eks.amazonaws.com/skip-containers` so pods admitted both before and after the association
+propagates behave identically without colliding with the webhook or leaking AWS credentials into
+non-seshi containers. On an IPv6 cluster, also set `store.credentials.podIdentity: ipv6`.
 
-```sh
-cat > pod-identity-check.yaml <<'EOF'
-apiVersion: v1
-kind: Pod
-metadata:
-  name: seshi-pod-identity-check
-spec:
-  serviceAccountName: seshi
-  restartPolicy: Never
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    runAsGroup: 999
-    seccompProfile: { type: RuntimeDefault }
-  containers:
-    - name: check
-      image: ghcr.io/dosu-ai/seshi:0.40.0
-      args: [--version]
-      securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities: { drop: [ALL] }
-EOF
-until
-  kubectl -n seshi delete pod seshi-pod-identity-check --ignore-not-found --wait
-  kubectl -n seshi create -f pod-identity-check.yaml >/dev/null &&
-    kubectl -n seshi get pod seshi-pod-identity-check \
-      -o jsonpath='{.spec.containers[0].env[*].name}' | grep -qw AWS_CONTAINER_CREDENTIALS_FULL_URI
-do sleep 15; done
-kubectl -n seshi delete pod seshi-pod-identity-check
-```
+During installation, each Deployment's `store-wait` init container and the bootstrap Job's `reach`
+step retry transient store access errors while EKS Pod Identity and IAM propagate (if credentials
+become ready before ACK finishes creating the bucket, Kubernetes restarts converge once the bucket
+exists). If `--timeout` runs out before propagation finishes, check the ACK resources
+(`kubectl -n seshi get buckets.s3.services.k8s.aws,roles.iam.services.k8s.aws,podidentityassociations.eks.services.k8s.aws seshi`);
+once the server pod is running, run `seshi admin init` in it if the bootstrap Job did not finish.
 
-An injected credential endpoint does not mean credentials work yet. The Pod Identity Agent
-still has to get them from EKS, and IAM changes take effect eventually, with no fixed bound. A
-seshi pod that starts too early exits and Kubernetes restarts it, but the bootstrap Job gives up
-after 6 retries and fails the upgrade. So also check that a pod as the seshi ServiceAccount can
-call STS:
+**Upgrading from chart 0.8.** Chart 0.9 removes `cloud.aws.provisionOnly` and
+`bootstrap.runOnUpgrade`, and automatically enables EKS Pod Identity projection (`ipv4` by
+default) when `cloud.aws.enabled` is true. Remove `cloud.aws.provisionOnly`,
+`bootstrap.runOnUpgrade` and any `AWS_EC2_METADATA_DISABLED` entry in `extraEnv` from your values
+before upgrading (and avoid `--reuse-values` if the previous release set them). On an IPv6 EKS
+cluster with `cloud.aws.enabled: true`, set `store.credentials.podIdentity: ipv6` before
+upgrading. If a 0.8 release only completed the `provisionOnly` step, run `seshi admin init` in the
+server pod after upgrading.
 
-```sh
-cat > pod-identity-sts.yaml <<'EOF'
-apiVersion: v1
-kind: Pod
-metadata:
-  name: seshi-pod-identity-sts
-spec:
-  serviceAccountName: seshi
-  restartPolicy: Never
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    runAsGroup: 1000
-    seccompProfile: { type: RuntimeDefault }
-  containers:
-    - name: sts
-      image: public.ecr.aws/aws-cli/aws-cli:2.27.50
-      args: [sts, get-caller-identity]
-      env:
-        - { name: HOME, value: /tmp }
-      securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities: { drop: [ALL] }
-      volumeMounts:
-        - { name: tmp, mountPath: /tmp }
-  volumes:
-    - { name: tmp, emptyDir: {} }
-EOF
-until
-  kubectl -n seshi delete pod seshi-pod-identity-sts --ignore-not-found --wait
-  kubectl -n seshi create -f pod-identity-sts.yaml >/dev/null &&
-    kubectl -n seshi wait pod seshi-pod-identity-sts --timeout=2m \
-      --for=jsonpath='{.status.phase}'=Succeeded
-do sleep 15; done
-kubectl -n seshi logs seshi-pod-identity-sts
-kubectl -n seshi delete pod seshi-pod-identity-sts
-```
-
-Then start seshi and bootstrap the first tokens in the same release:
-
-```sh
-helm upgrade seshi "$chart" -n seshi -f eks.yaml --wait --timeout 10m \
-  --set bootstrap.runOnUpgrade=true
-```
-
-For later upgrades, use the same values file without `bootstrap.runOnUpgrade` and without
-`--reuse-values`. Use the provision-only setting for a fresh release. It removes the seshi
-Deployments if you turn it on for a running release.
-
-EKS adds credential environment variables and mounts when it admits a pod. If the association
-is still propagating when a pod starts, a container restart in that pod cannot add the
-missing settings. After the association has propagated, replace the affected Deployment pods
-with `kubectl rollout restart` and rerun the Helm upgrade with `bootstrap.runOnUpgrade=true`
-if the bootstrap Job missed the association. The bootstrap reach step retries store access
-once the pod has credentials. The chart sets `AWS_EC2_METADATA_DISABLED=true` for the managed
-AWS store so seshi does not fall back to the node role.
-
-The chart refuses three things in this mode:
+The chart refuses conflicting or unsafe combinations in this mode:
 
 - **A bucket name with a dot.** seshi reaches S3 over virtual-hosted HTTPS
   (`https://<bucket>.s3.<region>.amazonaws.com`), and AWS's wildcard certificate does not cover
   a dotted name.
 - **The IRSA annotation** `eks.amazonaws.com/role-arn` on the ServiceAccount. A release that
-  used IRSA before may still carry it, and seshi 0.37.0 does not start with both.
+  used IRSA before may still carry it, and seshi does not start with both.
+- **Static credentials or conflicting AWS environment variables** in `store.credentials` or
+  `extraEnv` (`AWS_ACCESS_KEY_ID`, `AWS_CONTAINER_*`, `AWS_EC2_METADATA_DISABLED`, `S3_ENDPOINT`,
+  `AWS_ENDPOINT`, etc.), as well as `extraVolumes`/`extraVolumeMounts` colliding with
+  `eks-pod-identity-token` or `podAnnotations` overriding `eks.amazonaws.com/skip-containers`.
 - **A LanceDB index outside the bucket.** The role reaches the store's prefix in one bucket.
   With `config.search.backend: lance`, the default index is under that prefix. A
   `config.search.lance.uri` elsewhere in the same bucket, such as `s3://<bucket>/search-index`,
@@ -820,7 +751,8 @@ ingress:
 worker pod, a second policy denies ingress. The kubelet can still probe the worker on its node.
 NetworkPolicy rules are additive. With `networkPolicy.egress: null`, the chart leaves egress
 open. Set a Kubernetes egress rule list to restrict the API and worker, or `[]` to deny all
-egress. Allow DNS, bucket access, the platform's workload identity endpoint, and configured
+egress. Allow DNS, bucket access, the platform's workload identity endpoint (for EKS Pod Identity,
+`169.254.170.23/32` or `fd00:ec2::23/128` on TCP port 80), and configured
 sources as needed. If you restrict ingress, add your load balancer traffic and health probe
 sources to `networkPolicy.ingressFrom` for the CNI you use.
 

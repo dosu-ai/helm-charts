@@ -117,24 +117,56 @@ rm -f /work/config.txt
 echo "store $(cat /work/store-id): $url"
 {{- end }}
 
-{{/* Before anything is recorded: can seshi read the bucket? A wrong key, a role not attached yet
-or an endpoint out of reach stops the Job here, where a retry costs nothing: the status ConfigMap
-does not say `minting` yet, so no later run takes this one for a mint that was lost.
+{{/* Before anything is recorded (and on Deployment pods in store-wait): can seshi read the
+bucket? A wrong key, a role not attached yet or an endpoint out of reach stops the Job here, where
+a retry costs nothing: the status ConfigMap does not say `minting` yet, so no later run takes this
+one for a mint that was lost.
 `seshi workers status` opens the bucket as `seshi admin init` will, and makes no token. It is not
 strictly read-only: with `store.org` set and a marker that names no org, it records the org, as
 the release's own server pod does when it starts with the same config. It exits 0 when it has
-read the bucket, and 8 when it has and something about the workers wants
-attention, which is not this step's business. It also refuses a bucket with no seshi in it yet,
-which is what a first install can look like and is no failure to reach it. Should a later seshi
-word that refusal differently, the step fails until the server pod has started and left its
-marker in the bucket, then passes. */}}
+read the bucket, and 8 when it has and something about the workers wants attention, which is not
+this step's business. It also refuses a bucket with no seshi in it yet, which is what a first
+install can look like and is no failure to reach it. Should a later seshi word that refusal
+differently, the step fails until the server pod has started and left its marker in the bucket,
+then passes.
+When STORE_WAIT_SECONDS is above 0 (EKS Pod Identity), transient store access errors
+(`cannot read <store.url>` or `cannot read the runtime config in `) retry every 5s inside the
+container while EKS Pod Identity and IAM propagate, instead of hitting exponential
+CrashLoopBackOff; permanent local/config errors fail immediately. Note that seshi 0.40.0 treats a
+404 NoSuchBucket like an empty bucket here, so if credentials propagate before ACK creates the
+bucket, Kubernetes restarts converge once the bucket exists. */}}
 {{- define "seshi.bootstrapReach" -}}
 set -u
-seshi workers status --json --set "store.url=$STORE_URL" >/work/reach.txt 2>&1
-case "$?" in 0 | 8) exit 0 ;; esac
-grep -q 'no seshi deployment at ' /work/reach.txt && exit 0
-cat /work/reach.txt >&2
-exit 1
+sleep_pid=""
+trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null; rm -f /tmp/reach.txt; exit 143' TERM INT
+wait_seconds="${STORE_WAIT_SECONDS:-0}"
+deadline=$(( $(date +%s) + wait_seconds ))
+last_log=0
+while :; do
+  seshi workers status --json --set "store.url=$STORE_URL" >/tmp/reach.txt 2>&1
+  case "$?" in 0 | 8) rm -f /tmp/reach.txt; exit 0 ;; esac
+  if grep -Fq 'no seshi deployment at ' /tmp/reach.txt; then
+    rm -f /tmp/reach.txt
+    exit 0
+  fi
+  now=$(date +%s)
+  if [ "$wait_seconds" -le 0 ] || [ "$now" -ge "$deadline" ] || ! (grep -Fq -- "cannot read $STORE_URL" /tmp/reach.txt || grep -Fq 'cannot read the runtime config in ' /tmp/reach.txt); then
+    cat /tmp/reach.txt >&2
+    rm -f /tmp/reach.txt
+    exit 1
+  fi
+  if [ "$last_log" -eq 0 ] || [ $(( now - last_log )) -ge 30 ]; then
+    echo "waiting for store ($(( deadline - now ))s left):" >&2
+    cat /tmp/reach.txt >&2
+    last_log=$now
+  fi
+  rem=$(( deadline - now ))
+  [ "$rem" -gt 5 ] && rem=5
+  sleep "$rem" &
+  sleep_pid=$!
+  wait "$sleep_pid" || true
+  sleep_pid=""
+done
 {{- end }}
 
 {{/* Shell functions the curl steps share. */}}

@@ -42,6 +42,13 @@ store:
   # identity for az://, GKE Workload Identity for gs://. r2:// and an s3:// store on another
   # endpoint need keys. seshi 0.37.0 uses Pod Identity or keys on EKS.
   credentials:
+    # EKS Pod Identity for an s3:// store on AWS: "ipv4" (169.254.170.23) or "ipv6"
+    # ([fd00:ec2::23]), matching the cluster's IP family. Projects the pods.eks.amazonaws.com
+    # token and sets AWS_CONTAINER_CREDENTIALS_FULL_URI, AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
+    # and AWS_EC2_METADATA_DISABLED=true directly in the pods, so they do not depend on webhook
+    # admission timing and never fall back to the node's EC2 role. cloud.aws.enabled enables this
+    # automatically ("ipv4" unless "ipv6" is set here).
+    podIdentity: ""
     # A Secret you made. When empty and accessKeyId is set, the chart makes one.
     existingSecret: ""
     # The keys in it. seshi is given the ones for its URL's scheme.
@@ -87,8 +94,6 @@ redactionPacks: {}
 bootstrap:
   # Create the first tokens automatically for bucket stores.
   enabled: true
-  # Also run the bootstrap Job on upgrade. Use this to finish a staged EKS install.
-  runOnUpgrade: false
   # Defaults to <fullname>-initial-admin.
   secretName: ""
   # The admin token's owner (`seshi admin init --owner`): a person's owner id.
@@ -210,8 +215,9 @@ serviceAccount:
   name: ""
   # Workload identity goes here: iam.gke.io/gcp-service-account (GKE) or
   # azure.workload.identity/client-id (AKS). EKS Pod Identity takes no annotation: associate the
-  # role with this account's name. The bootstrap Job runs as this service account too when the
-  # chart makes it (create: true), so `seshi admin init` reaches the bucket the same way.
+  # role with this account's name and set store.credentials.podIdentity (or cloud.aws.enabled).
+  # The bootstrap Job runs as this service account too when the chart makes it (create: true), so
+  # `seshi admin init` reaches the bucket the same way.
   annotations: {}
 
 networkPolicy:
@@ -222,7 +228,8 @@ networkPolicy:
   enabled: false
   ingressFrom: []
   # Kubernetes NetworkPolicyEgressRule list for the API and worker. Null leaves egress open.
-  # [] denies egress. Include DNS, store, identity endpoints and any configured sources.
+  # [] denies egress. Include DNS, store, identity endpoints (169.254.170.23/32 or
+  # fd00:ec2::23/128 on TCP 80 for EKS Pod Identity) and any configured sources.
   egress: null
 
 # Kubernetes pod security settings for server, worker, bootstrap and helm test.
@@ -297,10 +304,9 @@ priorityClassName: ""
 # Use store.url for the bucket and prefix, and store.region for AWS.
 cloud:
   aws:
-    # Create the S3 Bucket, IAM Role and EKS PodIdentityAssociation with ACK.
+    # Create the S3 Bucket, IAM Role and EKS PodIdentityAssociation with ACK. Also enables EKS Pod
+    # Identity projection ("ipv4", or "ipv6" via store.credentials.podIdentity) so one install works.
     enabled: false
-    # First install only. Wait for ACK before starting seshi and its bootstrap Job.
-    provisionOnly: false
     # EKS cluster name and 12-digit account ID. The cluster and bucket use store.region. The
     # bucket name in store.url cannot contain dots, and serviceAccount.annotations cannot carry
     # the IRSA annotation eks.amazonaws.com/role-arn.
