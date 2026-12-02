@@ -696,24 +696,27 @@ config:
   the worker (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`)
   if nodes enforce ephemeral-storage quotas.
 - **Search between compactions.** New rows reach the full-text index only when the worker
-  compacts `events`. The worker compacts once `search.lance.optimize_rows` rows are unindexed
-  (10,000 by default), checking after every page it commits. A search scans the unindexed rows
-  only while there are at most `search.lance.scan_rows`, which from seshi 0.41.0 is one fewer
-  than `optimize_rows` unless set (9,999). Past that, the worker is compacting or about to, so a
-  search reads the index alone and answers `partial: true` until the compaction finishes. Search
-  stays fast during a large upload, and the newest sessions appear once a compaction has indexed
-  them. `search.lance.scan_rows: 20000` restores seshi 0.40's cutoff, which scanned tails of up
-  to 20,000 rows and slowed every search while a compaction ran. `scan_rows` is not a hard cap:
-  a filtered search scans every unindexed row while one of the table's scalar indexes is behind
-  the full-text index, and any search does when seshi cannot read the index statistics. Size
-  API pods for that work as well.
+  compacts `events`, which it does once `search.lance.optimize_rows` rows are unindexed (10,000
+  by default), checking between the pages it commits and at the end of each pass. A search scans
+  the unindexed rows of the table version it reads only while there are at most
+  `search.lance.scan_rows`. From seshi 0.41.0 that is one fewer than `optimize_rows` unless set
+  (9,999), so a bigger tail means the worker is compacting or about to. Past it, a search reads
+  the index alone and answers `partial: true`, leaving out the rows it skipped, until a
+  compaction indexes them and the pod reads the new version. Search stays fast during a large
+  upload, and the newest sessions appear once a compaction has indexed them.
+  `config.search.lance.scan_rows: 20000` restores seshi 0.40's cutoff: searches then scan tails
+  of up to 20,000 rows, which on S3 took seconds while a compaction ran. `scan_rows` is not a
+  hard cap: a filtered search scans every unindexed row while one of the table's scalar indexes
+  is behind the full-text index, any search does when seshi cannot read the index statistics,
+  and a prefix search (`word*`) can scan up to 20,000 rows while the prefix index lags. Size API
+  pods for that work as well.
   On EKS (S3) and GKE (GCS) with seshi 0.41.1, 24 clients uploaded about 23,000 sessions in 7
   minutes through rollout restarts, a node drain and a forced pod deletion. Median search was
-  161 to 182 ms (p95 473 to 839 ms), and 80% of searches during the upload answered
+  161 to 182 ms (p95 473 to 839 ms), and 79 to 80% of searches during the upload answered
   `partial: true`. Before the first compaction, searches that scanned the unindexed rows took
-  0.5 s (GCS) to 2.7 s (S3) at the median. Compactions took 43 to 97 seconds, longer as the
+  0.5 s (GCS) to 2.7 s (S3) at the median. Compactions took 20 to 97 seconds, longer as the
   index grew. The worker had indexed every session 3.5 to 6 minutes after the uploads stopped,
-  and lookups of random sessions 10 minutes after found all of them.
+  and 10 minutes after, lookups of 636 and 716 random sessions found every one.
   [seshi search documentation](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb).
 - **Upgrading from chart 0.3.0** (seshi 0.29.0) rebuilds the index: seshi 0.36.1 reads a newer
   index format, so `GET /v1/search` answers `503 index_building` until the worker has read every
