@@ -654,6 +654,13 @@ helm upgrade <release> ... --set api.autoscaling.enabled=true
 Helm 3, and Helm 4 on a release it applies client-side, always delete the field, so make that
 upgrade when one API pod can carry the traffic for a few seconds.
 
+Each API pod takes in at most 8 uploads and OTLP requests at once, holding at most `512MiB` of
+their bodies (`config.limits.max_concurrent_ingest` and `config.limits.max_ingest_bytes`, from
+seshi 0.42.0). Past either it answers `429 ingest_busy` with `Retry-After` before reading the
+body, and seshi's uploader waits that long and tries again, so many machines backfilling at once
+slow down instead of failing. To take a large backfill faster, add API pods, or raise the limits
+along with `resources.limits.memory`.
+
 `podDisruptionBudget.minAvailable: 1` blocks every voluntary eviction, a node drain among them,
 while only one API pod runs. With autoscaling, keep `minReplicas` at 2 or more. To budget with
 `maxUnavailable` instead, clear the default `minAvailable`:
@@ -695,6 +702,12 @@ config:
   them killed, and the worker passed `3Gi`. Start with a `3Gi` limit for API pods and `4Gi` for
   the worker (`worker.resources`), and bound `/tmp` with `emptyDir.tmpSizeLimit` (e.g. `1Gi`)
   if nodes enforce ephemeral-storage quotas.
+  From seshi 0.43.0 the worker commits about `search.lance.batch_bytes` (`32MiB`) of rows at a
+  time, however long the backlog's sessions are. From 0.44.0 each pod's LanceDB caches are
+  bounded by `search.lance.index_cache` (`512MiB`) and `search.lance.metadata_cache` (`128MiB`),
+  where LanceDB's own defaults are 6 GiB and 1 GiB, and the worker's routine compactions
+  rewrite at most 50,000 rows of `events` at a time. The limits above were measured before these
+  bounds; keep them until your own load shows the pods well under them.
 - **Search between compactions.** New rows reach the full-text index only when the worker
   compacts `events`, which it does once `search.lance.optimize_rows` rows are unindexed (10,000
   by default), checking between the pages it commits and at the end of each pass. A search scans
@@ -718,6 +731,16 @@ config:
   index grew. The worker had indexed every session 3.5 to 6 minutes after the uploads stopped,
   and 10 minutes after, lookups of 636 and 716 random sessions found every one.
   [seshi search documentation](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb).
+- **Prefix search** (`word*`) reads an index of every word's prefixes. From seshi 0.44.0,
+  `config.search.lance.prefix: false` leaves it out: on 1M records that cut compaction time by
+  44% and the worker's peak memory by 22%. `word*` then answers `400 bad_query`, while words,
+  phrases and a negated prefix (`-word*`) still work. Changing it rebuilds the index beside the
+  live one, which keeps answering until the new one is ready.
+  Change it only once every pod runs 0.44.0 or later: an older API pod answers `word*` with
+  `503` on an index built without prefixes, and an older worker still running during the
+  rollout writes the prefixes back in.
+- **Upgrading from chart 0.10.0** (seshi 0.41.1) keeps the index: seshi 0.44.0 reads the same
+  index format, and `prefix` stays on unless you set it.
 - **Upgrading from chart 0.3.0** (seshi 0.29.0) rebuilds the index: seshi 0.36.1 reads a newer
   index format, so `GET /v1/search` answers `503 index_building` until the worker has read every
   feed again. That took about 20 seconds for 2,500 sessions on kind, and takes longer with more.
