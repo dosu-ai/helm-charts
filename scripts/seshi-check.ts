@@ -1108,6 +1108,39 @@ async function checkProbeAndServiceOverrides(): Promise<string[]> {
   return [defaulted, overridden];
 }
 
+/** The chart's search freshness defaults: search.interval 5s always, and
+ * search.lance.read_consistency 1s with LanceDB only, each kept when config sets it. */
+async function checkSearchFreshness(): Promise<string[]> {
+  const base = ["helm", "template", RELEASE, CHART, ...S3, "--show-only", "templates/configmap.yaml"];
+  const cases: { set: string[]; interval: string; consistency?: string }[] = [
+    { set: [], interval: "5s" },
+    { set: ["--set", "config.search.backend=lance"], interval: "5s", consistency: "1s" },
+    {
+      set: [
+        "--set",
+        "config.search.backend=lance,config.search.interval=15s,config.search.lance.read_consistency=5s",
+      ],
+      interval: "15s",
+      consistency: "5s",
+    },
+  ];
+  return mapLimit(cases, CONCURRENCY, async ({ set, interval, consistency }) => {
+    const what = `search freshness with ${set.join(" ") || "the defaults"}`;
+    const out = await must([...base, ...set], what);
+    const toml = manifests(out)[0]?.data?.["seshi.toml"];
+    if (toml === undefined) throw new Error(`${what}: no seshi.toml`);
+    const search = (Bun.TOML.parse(toml) as { search?: Record<string, unknown> }).search ?? {};
+    const lance = search.lance as Record<string, unknown> | undefined;
+    if (search.interval !== interval) {
+      throw new Error(`${what}: search.interval is ${String(search.interval)}`);
+    }
+    if (lance?.read_consistency !== consistency) {
+      throw new Error(`${what}: search.lance.read_consistency is ${String(lance?.read_consistency)}`);
+    }
+    return out;
+  });
+}
+
 /** Exactly one pod runs the worker, the pods the Service selects serve the API, and an
  * autoscaled API Deployment omits spec.replicas so HPA never conflicts with Helm upgrades. */
 function checkRoles(file: string, docs: Manifest[]): void {
@@ -1666,6 +1699,7 @@ if (import.meta.main) {
       otherRendered,
       cloudRendered,
       probeRendered,
+      freshnessRendered,
       versionRendered,
       bindingRendered,
     ] = await Promise.all([
@@ -1674,6 +1708,7 @@ if (import.meta.main) {
       checkRenders(),
       checkCloudStaging(),
       checkProbeAndServiceOverrides(),
+      checkSearchFreshness(),
       checkImageVersions(),
       checkBindingNames(),
       checkRefused(),
@@ -1696,6 +1731,7 @@ if (import.meta.main) {
       ...otherRendered,
       ...cloudRendered,
       ...probeRendered,
+      ...freshnessRendered,
       ...versionRendered,
       ...bindingRendered,
     ];

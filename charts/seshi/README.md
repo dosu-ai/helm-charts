@@ -734,6 +734,31 @@ podDisruptionBudget:
   maxUnavailable: 1
 ```
 
+### Search freshness
+
+seshi's indexer reads every owner's change feed, indexes what is new, and, once it has caught
+up, waits `search.interval` before it reads again. With `search.backend: lance`, each API pod
+also keeps the index version it last read for `search.lance.read_consistency` before it looks
+for a newer one. Unless `config` sets them, the chart uses `search.interval: 5s` and
+`search.lance.read_consistency: 1s`. seshi's own defaults are 15s and 5s. At normal load, an
+upload is then searchable within about 1 to 6 seconds. During a large upload burst, freshness
+depends on how fast the worker indexes, not on these settings ("Search between compactions"
+below).
+
+Each pass lists every owner's feed, so the interval sets your bucket's LIST requests. With
+LanceDB one worker runs the indexer; with SQLite every API pod runs its own, so multiply by the
+number of API pods. At S3 Standard's $0.005 per 1,000 LIST requests:
+
+| `search.interval` | LIST requests per owner per month, per indexer | Cost per owner per month |
+|---|---|---|
+| 15s (seshi's default) | about 173,000 | about $0.86 |
+| 5s (the chart's default) | about 518,000 | about $2.59 |
+| 2s | about 1.3 million | about $6.48 |
+| 1s | about 2.6 million | about $12.96 |
+
+`read_consistency` costs a version check per API pod at most once per interval, and only while
+searches arrive. Set either value under `config.search` to change it.
+
 ### A shared search index
 
 With `search.backend: lance` ([search.md](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb)),

@@ -294,6 +294,18 @@ and the chart's packs set by the chart. */}}
 {{- if and (ne (toString (get $search "backend")) "lance") (not (hasKey $search "path")) }}
 {{- $_ := set $search "path" "/data/search/index.sqlite" }}
 {{- end }}
+{{- /* Fresher search than seshi's own defaults (15s and 5s): an upload is searchable within
+about 1 to 6 seconds at normal load. A shorter interval lists every owner's feed more often. */}}
+{{- if not (hasKey $search "interval") }}
+{{- $_ := set $search "interval" "5s" }}
+{{- end }}
+{{- if eq (toString (get $search "backend")) "lance" }}
+{{- $lance := get $search "lance" | default dict }}
+{{- if not (hasKey $lance "read_consistency") }}
+{{- $_ := set $lance "read_consistency" "1s" }}
+{{- end }}
+{{- $_ := set $search "lance" $lance }}
+{{- end }}
 {{- $_ := set $config "search" $search }}
 {{- if .Values.redactionPacks }}
 {{- $redaction := get $config "redaction" | default dict }}

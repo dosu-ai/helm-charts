@@ -65,6 +65,11 @@ store:
 # The rest of seshi.toml, as YAML: auth, default_visibility, filter, limits, records, redaction,
 # review, sources, search, worker, capture. The chart sets [store], server.listen and (unless
 # given here) search.path itself. Set server.shutdown_grace here to change SIGTERM draining.
+# Unless set here, the chart also sets search.interval to 5s and, with search.backend: lance,
+# search.lance.read_consistency to 1s, so an upload is searchable within about 1 to 6 seconds
+# at normal load (seshi's own defaults are 15s and 5s). Each indexer pass lists every owner's
+# change feed in the bucket, so a shorter interval costs more LIST requests; README.md,
+# "Search freshness", has the numbers.
 # Keep secrets in Secrets and reference them as
 # { env = "NAME" } with extraEnv, or { file = "/path" } with extraVolumes.
 config: {}
