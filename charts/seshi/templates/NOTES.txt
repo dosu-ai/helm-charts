@@ -5,7 +5,7 @@ ACK is provisioning the S3 bucket, IAM role and Pod Identity association for {{ 
 using EKS Pod Identity ({{ include "seshi.podIdentity" . }}){{ if eq (include "seshi.podIdentity" .) "ipv4" }}; set store.credentials.podIdentity=ipv6 on IPv6 clusters{{ end }}.
 The server and bootstrap pods wait for credentials and IAM to propagate. Watch ACK progress with:
 
-  kubectl -n {{ .Release.Namespace }} get buckets.s3.services.k8s.aws,roles.iam.services.k8s.aws,podidentityassociations.eks.services.k8s.aws {{ include "seshi.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get buckets.s3.services.k8s.aws/{{ include "seshi.fullname" . }} roles.iam.services.k8s.aws/{{ include "seshi.fullname" . }} podidentityassociations.eks.services.k8s.aws/{{ include "seshi.fullname" . }}
 {{- end }}
 
 {{- $hpa := .Values.api.autoscaling | default dict }}

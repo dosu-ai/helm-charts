@@ -353,7 +353,7 @@ During installation, each Deployment's `store-wait` init container and the boots
 step retry transient store access errors while EKS Pod Identity and IAM propagate (if credentials
 become ready before ACK finishes creating the bucket, Kubernetes restarts converge once the bucket
 exists). If `--timeout` runs out before propagation finishes, check the ACK resources
-(`kubectl -n seshi get buckets.s3.services.k8s.aws,roles.iam.services.k8s.aws,podidentityassociations.eks.services.k8s.aws seshi`);
+(`kubectl -n seshi get buckets.s3.services.k8s.aws/seshi roles.iam.services.k8s.aws/seshi podidentityassociations.eks.services.k8s.aws/seshi`);
 once the server pod is running, run `seshi admin init` in it if the bootstrap Job did not finish.
 
 **Upgrading from chart 0.8.** Chart 0.9 removes `cloud.aws.provisionOnly` and

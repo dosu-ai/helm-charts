@@ -143,14 +143,27 @@ wait_seconds="${STORE_WAIT_SECONDS:-0}"
 deadline=$(( $(date +%s) + wait_seconds ))
 last_log=0
 while :; do
-  seshi workers status --json --set "store.url=$STORE_URL" >/tmp/reach.txt 2>&1
-  case "$?" in 0 | 8) rm -f /tmp/reach.txt; exit 0 ;; esac
+  if [ "$wait_seconds" -gt 0 ]; then
+    rem=$(( deadline - $(date +%s) ))
+    [ "$rem" -lt 1 ] && rem=1
+    call_timeout=$rem
+    [ "$call_timeout" -gt 30 ] && call_timeout=30
+    timeout "$call_timeout" seshi workers status --json --set "store.url=$STORE_URL" >/tmp/reach.txt 2>&1
+    rc=$?
+    if [ "$rc" -eq 124 ]; then
+      printf 'timed out after %ss checking %s\n' "$call_timeout" "$STORE_URL" >>/tmp/reach.txt
+    fi
+  else
+    seshi workers status --json --set "store.url=$STORE_URL" >/tmp/reach.txt 2>&1
+    rc=$?
+  fi
+  case "$rc" in 0 | 8) rm -f /tmp/reach.txt; exit 0 ;; esac
   if grep -Fq 'no seshi deployment at ' /tmp/reach.txt; then
     rm -f /tmp/reach.txt
     exit 0
   fi
   now=$(date +%s)
-  if [ "$wait_seconds" -le 0 ] || [ "$now" -ge "$deadline" ] || ! (grep -Fq -- "cannot read $STORE_URL" /tmp/reach.txt || grep -Fq 'cannot read the runtime config in ' /tmp/reach.txt); then
+  if [ "$wait_seconds" -le 0 ] || [ "$now" -ge "$deadline" ] || ! ([ "$rc" -eq 124 ] || grep -Fq -- "cannot read $STORE_URL" /tmp/reach.txt || grep -Fq 'cannot read the runtime config in ' /tmp/reach.txt); then
     cat /tmp/reach.txt >&2
     rm -f /tmp/reach.txt
     exit 1

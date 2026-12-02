@@ -1358,7 +1358,10 @@ function assertPodIdentityPod(
   ) {
     throw new Error(`${what}: invalid Pod Identity volume: ${JSON.stringify(volume)}`);
   }
-  const annotations = doc.spec?.template?.metadata?.annotations ?? doc.metadata?.annotations ?? {};
+  const annotations =
+    doc.kind === "Pod"
+      ? (doc.metadata?.annotations ?? {})
+      : (doc.spec?.template?.metadata?.annotations ?? {});
   const skip = (annotations["eks.amazonaws.com/skip-containers"] ?? "").split(",").filter(Boolean);
   for (const name of expectedSkip) {
     if (!skip.includes(name)) {
@@ -1366,6 +1369,11 @@ function assertPodIdentityPod(
     }
   }
   const containers = [...(spec.initContainers ?? []), ...spec.containers];
+  for (const expected of expectedSeshiContainers) {
+    if (!containers.some((c) => c.name === expected)) {
+      throw new Error(`${what}: missing expected container ${expected}`);
+    }
+  }
   for (const container of containers) {
     const isSeshi = expectedSeshiContainers.includes(container.name);
     const hasUri = envOf(container, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
@@ -1566,26 +1574,38 @@ async function checkPodIdentity(scratch: string): Promise<string[]> {
   ) {
     throw new Error("helm test Pod did not merge eks.amazonaws.com/skip-containers cleanly");
   }
-  const checksumCheck = await must(
-    [
-      "helm",
-      "template",
-      RELEASE,
-      CHART,
-      ...S3,
-      "--set-json",
-      'podAnnotations={"checksum/config":"spoofed","checksum/secret":"spoofed"}',
-    ],
-    "chart checksum annotations win over podAnnotations",
-  );
+  const checksumBaseArgs = [
+    "helm",
+    "template",
+    RELEASE,
+    CHART,
+    ...S3,
+    "--set",
+    "store.credentials.accessKeyId=ak,store.credentials.secretAccessKey=sk",
+  ];
+  const [checksumBaseline, checksumCheck] = await Promise.all([
+    must(checksumBaseArgs, "chart checksum baseline"),
+    must(
+      [
+        ...checksumBaseArgs,
+        "--set-json",
+        'podAnnotations={"checksum/config":"spoofed","checksum/secret":"spoofed"}',
+      ],
+      "chart checksum annotations win over podAnnotations",
+    ),
+  ]);
+  const baselineAnns =
+    find(manifests(checksumBaseline), "Deployment", RELEASE).spec?.template?.metadata
+      ?.annotations ?? {};
   const checksumAnns =
     find(manifests(checksumCheck), "Deployment", RELEASE).spec?.template?.metadata?.annotations ??
     {};
-  if (
-    checksumAnns["checksum/config"] === "spoofed" ||
-    checksumAnns["checksum/secret"] === "spoofed"
-  ) {
-    throw new Error("podAnnotations overrode chart checksum/* annotations");
+  for (const key of ["checksum/config", "checksum/secret"]) {
+    if (!baselineAnns[key] || checksumAnns[key] !== baselineAnns[key]) {
+      throw new Error(
+        `podAnnotations overrode or dropped ${key}: got ${checksumAnns[key]}, want ${baselineAnns[key]}`,
+      );
+    }
   }
 
   // 6. Exercise the rendered reach script in Docker: permanent errors fail immediately;
@@ -1616,22 +1636,25 @@ async function checkPodIdentity(scratch: string): Promise<string[]> {
     "-e",
     "STORE_URL=s3://example-seshi-sessions/production",
   ];
-  const startPerm = Date.now();
-  const [perm, noWait, transient] = await Promise.all([
-    run([
-      ...baseDocker,
-      "-e",
-      "STORE_WAIT_SECONDS=30",
-      "-e",
-      "AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/irsa",
-      "-e",
-      "AWS_ROLE_ARN=arn:aws:iam::123456789012:role/x",
-      "--entrypoint",
-      "/bin/sh",
-      ackReach.image,
-      "-c",
-      reachScript,
-    ]),
+  const [permResult, noWait, transient] = await Promise.all([
+    (async () => {
+      const started = Date.now();
+      const res = await run([
+        ...baseDocker,
+        "-e",
+        "STORE_WAIT_SECONDS=30",
+        "-e",
+        "AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/irsa",
+        "-e",
+        "AWS_ROLE_ARN=arn:aws:iam::123456789012:role/x",
+        "--entrypoint",
+        "/bin/sh",
+        ackReach.image,
+        "-c",
+        reachScript,
+      ]);
+      return { ...res, elapsedMs: Date.now() - started };
+    })(),
     run([
       ...baseDocker,
       "-e",
@@ -1665,28 +1688,37 @@ async function checkPodIdentity(scratch: string): Promise<string[]> {
       reachScript,
     ]),
   ]);
-  const elapsedMs = Date.now() - startPerm;
   if (
-    perm.code === 0 ||
-    elapsedMs > 15_000 ||
-    !perm.stderr.includes("AWS_WEB_IDENTITY_TOKEN_FILE")
+    permResult.code === 0 ||
+    permResult.elapsedMs > 15_000 ||
+    !permResult.stderr.includes("AWS_WEB_IDENTITY_TOKEN_FILE")
   ) {
     throw new Error(
-      `reach permanent error check failed (code=${perm.code}, ${elapsedMs}ms): ${perm.stderr}`,
+      `reach permanent error check failed (code=${permResult.code}, ${permResult.elapsedMs}ms): ${permResult.stderr}`,
     );
   }
-  if (noWait.code === 0 || noWait.stderr.includes("waiting for store")) {
+  const storeErr = "cannot read s3://example-seshi-sessions/production";
+  const countErr = (s: string) => s.split(storeErr).length - 1;
+  if (
+    noWait.code === 0 ||
+    noWait.stderr.includes("waiting for store") ||
+    countErr(noWait.stderr) !== 1
+  ) {
     throw new Error(
       `reach STORE_WAIT_SECONDS=0 check failed (code=${noWait.code}): ${noWait.stderr}`,
     );
   }
-  if (transient.code === 0 || !transient.stderr.includes("waiting for store")) {
+  if (
+    transient.code === 0 ||
+    !transient.stderr.includes("waiting for store") ||
+    countErr(transient.stderr) < 2
+  ) {
     throw new Error(
       `reach transient retry check failed (code=${transient.code}): ${transient.stderr}`,
     );
   }
 
-  return [ackNlb, ackLance, byoExistingSa, s3NoPi, s3SkipMerge, checksumCheck];
+  return [ackNlb, ackLance, byoExistingSa, s3NoPi, s3SkipMerge, checksumBaseline, checksumCheck];
 }
 
 async function checkProbeAndServiceOverrides(): Promise<string[]> {
@@ -1982,12 +2014,18 @@ function checkMounts(doc: Manifest, spec: PodSpec): void {
       (e) => e.name === "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
     )?.value;
     if (podIdFile !== undefined) {
-      const mount = mounts.find((m) => podIdFile.startsWith(`${m.mountPath}/`));
-      const vol = mount && spec.volumes?.find((v) => v.name === mount.name);
-      const sat = vol?.projected?.sources?.find((s) => s.serviceAccountToken)?.serviceAccountToken;
-      if (!mount || sat?.audience !== "pods.eks.amazonaws.com") {
+      const matched = mounts.some((m) => {
+        const vol = spec.volumes?.find((v) => v.name === m.name);
+        return vol?.projected?.sources?.some(
+          (s) =>
+            s.serviceAccountToken?.audience === "pods.eks.amazonaws.com" &&
+            s.serviceAccountToken.path !== undefined &&
+            posix.join(m.mountPath, s.serviceAccountToken.path) === podIdFile,
+        );
+      });
+      if (!matched) {
         throw new Error(
-          `${what}: ${container.name} names ${podIdFile} without a pods.eks.amazonaws.com token mount`,
+          `${what}: ${container.name} names ${podIdFile} without a matching pods.eks.amazonaws.com token mount`,
         );
       }
     }
@@ -2001,7 +2039,14 @@ function checkMounts(doc: Manifest, spec: PodSpec): void {
       }
       if (
         !isSeshi &&
-        (podIdFile !== undefined || mounts.some((m) => m.name === POD_IDENTITY_TOKEN))
+        (podIdFile !== undefined ||
+          mounts.some((m) => {
+            if (m.name === POD_IDENTITY_TOKEN) return true;
+            const vol = spec.volumes?.find((v) => v.name === m.name);
+            return vol?.projected?.sources?.some(
+              (s) => s.serviceAccountToken?.audience === "pods.eks.amazonaws.com",
+            );
+          }))
       ) {
         throw new Error(`${what}: ${container.name} must not receive the EKS Pod Identity token`);
       }
