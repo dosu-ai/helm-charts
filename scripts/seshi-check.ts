@@ -615,6 +615,296 @@ const REFUSED: { name: string; args: string[]; error: string }[] = [
     ],
     error: "pathtype",
   },
+  {
+    name: "removed cloud.aws.provisionOnly",
+    args: [...ACK, "--set", "cloud.aws.provisionOnly=true"],
+    error: "provisionOnly",
+  },
+  {
+    name: "removed bootstrap.runOnUpgrade",
+    args: [...S3, "--set", "bootstrap.runOnUpgrade=true"],
+    error: "runOnUpgrade",
+  },
+  {
+    name: "an invalid store.credentials.podIdentity value",
+    args: [...S3, "--set", "store.region=us-east-1,store.credentials.podIdentity=dualstack"],
+    error: "podIdentity",
+  },
+  {
+    name: "a URL in store.credentials.podIdentity",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=http://169.254.170.23/v1/credentials",
+    ],
+    error: "podIdentity",
+  },
+  {
+    name: "podIdentity on an r2:// store",
+    args: ["--set", "store.url=r2://b/p,store.region=us-east-1,store.credentials.podIdentity=ipv4"],
+    error: "requires an s3:// store.url",
+  },
+  {
+    name: "podIdentity on an az:// store",
+    args: ["--set", "store.url=az://c/p,store.region=us-east-1,store.credentials.podIdentity=ipv4"],
+    error: "requires an s3:// store.url",
+  },
+  {
+    name: "podIdentity on a gs:// store",
+    args: ["--set", "store.url=gs://b/p,store.region=us-east-1,store.credentials.podIdentity=ipv4"],
+    error: "requires an s3:// store.url",
+  },
+  {
+    name: "podIdentity on a file:// store",
+    args: [
+      "--set",
+      "store.url=file:///data/store,persistence.enabled=true,store.region=us-east-1,store.credentials.podIdentity=ipv4",
+    ],
+    error: "requires an s3:// store.url",
+  },
+  {
+    name: "podIdentity with cloud.gcp.enabled",
+    args: [
+      "-f",
+      join(CI_VALUES, "gke-ingress-values.yaml"),
+      ...apiFlags([...KCC_APIS, "cloud.google.com/v1"]),
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+    ],
+    error: "cannot be combined with cloud.gcp.enabled",
+  },
+  {
+    name: "podIdentity without store.region",
+    args: [...S3, "--set", "store.credentials.podIdentity=ipv4"],
+    error: "requires store.region",
+  },
+  {
+    name: "podIdentity with a non-AWS store.endpoint",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.endpoint=http://rustfs:9000,store.credentials.podIdentity=ipv4",
+    ],
+    error: "requires an AWS S3 endpoint",
+  },
+  {
+    name: "podIdentity with a plaintext amazonaws.com store.endpoint",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.endpoint=http://s3.us-east-1.amazonaws.com,store.credentials.podIdentity=ipv4",
+    ],
+    error: "requires an AWS S3 endpoint",
+  },
+  {
+    name: "podIdentity with a spoofed amazonaws.com store.endpoint",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.endpoint=https://s3.amazonaws.com.evil.com,store.credentials.podIdentity=ipv4",
+    ],
+    error: "requires an AWS S3 endpoint",
+  },
+  {
+    name: "podIdentity with store.credentials.existingSecret",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4,store.credentials.existingSecret=s",
+    ],
+    error: "cannot be combined with store.credentials keys or existingSecret",
+  },
+  {
+    name: "podIdentity with inline store.credentials keys",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4,store.credentials.accessKeyId=a,store.credentials.secretAccessKey=b",
+    ],
+    error: "cannot be combined with store.credentials keys or existingSecret",
+  },
+  {
+    name: "podIdentity with the IRSA annotation",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'serviceAccount.annotations={"eks.amazonaws.com/role-arn":"arn:aws:iam::123456789012:role/old"}',
+    ],
+    error: "remove the IRSA annotation eks.amazonaws.com/role-arn",
+  },
+  {
+    name: "podIdentity with serviceAccount.create=false and bootstrap enabled",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4,serviceAccount.create=false,serviceAccount.name=existing-sa",
+    ],
+    error: "cannot run the bootstrap Job",
+  },
+  {
+    name: "podIdentity with podAnnotations setting eks.amazonaws.com/skip-containers",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'podAnnotations={"eks.amazonaws.com/skip-containers":"seshi"}',
+    ],
+    error: "podAnnotations cannot set eks.amazonaws.com/skip-containers",
+  },
+  {
+    name: "podIdentity with extraVolumes colliding on eks-pod-identity-token",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'extraVolumes=[{"name":"eks-pod-identity-token","emptyDir":{}}]',
+    ],
+    error: "extraVolumes cannot define volume eks-pod-identity-token",
+  },
+  {
+    name: "podIdentity with extraVolumeMounts colliding on eks-pod-identity-token name",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'extraVolumeMounts=[{"name":"eks-pod-identity-token","mountPath":"/other"}]',
+    ],
+    error: "extraVolumeMounts cannot use name eks-pod-identity-token",
+  },
+  {
+    name: "podIdentity with extraVolumeMounts colliding on token mountPath",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'extraVolumeMounts=[{"name":"other","mountPath":"/var/run/secrets/pods.eks.amazonaws.com/serviceaccount/"}]',
+    ],
+    error: "extraVolumeMounts cannot use name eks-pod-identity-token",
+  },
+  {
+    name: "podIdentity with extraVolumeMounts colliding via dot segment",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'extraVolumeMounts=[{"name":"other","mountPath":"/var/run/secrets/pods.eks.amazonaws.com/./serviceaccount"}]',
+    ],
+    error: "extraVolumeMounts cannot use name eks-pod-identity-token",
+  },
+  {
+    name: "podIdentity with extraVolumeMounts colliding via /run alias",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'extraVolumeMounts=[{"name":"other","mountPath":"/run/secrets/pods.eks.amazonaws.com/serviceaccount"}]',
+    ],
+    error: "extraVolumeMounts cannot use name eks-pod-identity-token",
+  },
+  {
+    name: "podIdentity with extraContainers mounting eks-pod-identity-token",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4",
+      "--set-json",
+      'extraContainers=[{"name":"sidecar","image":"busybox:1","volumeMounts":[{"name":"eks-pod-identity-token","mountPath":"/tok"}]}]',
+    ],
+    error: "extraContainers[sidecar] cannot mount eks-pod-identity-token",
+  },
+  ...["S3_ENDPOINT", "AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"].map((name) => ({
+    name: `${name} in extraEnv with podIdentity`,
+    args: [
+      ...S3,
+      "--set",
+      `store.region=us-east-1,store.credentials.podIdentity=ipv4,extraEnv[0].name=${name},extraEnv[0].value=x`,
+    ],
+    error: `extraEnv: ${name} would change store.endpoint`,
+  })),
+  {
+    name: "SESHI_STORE__REGION in extraEnv with podIdentity",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4,extraEnv[0].name=SESHI_STORE__REGION,extraEnv[0].value=eu-west-1",
+    ],
+    error: "extraEnv: SESHI_STORE__REGION would change store.region",
+  },
+  {
+    name: "SESHI_STORE__CREDENTIALS__ in extraEnv with podIdentity",
+    args: [
+      ...S3,
+      "--set",
+      "store.region=us-east-1,store.credentials.podIdentity=ipv4,extraEnv[0].name=SESHI_STORE__CREDENTIALS__ACCESS_KEY_ID,extraEnv[0].value=x",
+    ],
+    error:
+      "extraEnv: SESHI_STORE__CREDENTIALS__ACCESS_KEY_ID cannot be set when EKS Pod Identity is enabled",
+  },
+  ...[
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_EC2_METADATA_DISABLED",
+  ].map((name) => ({
+    name: `${name} in extraEnv with podIdentity`,
+    args: [
+      ...S3,
+      "--set",
+      `store.region=us-east-1,store.credentials.podIdentity=ipv4,extraEnv[0].name=${name},extraEnv[0].value=x`,
+    ],
+    error: `extraEnv: ${name} is managed by the chart when EKS Pod Identity is enabled`,
+  })),
+  ...[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "S3_ACCESS_KEY_ID",
+    "S3_SECRET_ACCESS_KEY",
+    "S3_SESSION_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+  ].map((name) => ({
+    name: `${name} in extraEnv with podIdentity`,
+    args: [
+      ...S3,
+      "--set",
+      `store.region=us-east-1,store.credentials.podIdentity=ipv4,extraEnv[0].name=${name},extraEnv[0].value=x`,
+    ],
+    error: `extraEnv: ${name} cannot be set when EKS Pod Identity is enabled`,
+  })),
+  ...["STORE_URL", "STORE_WAIT_SECONDS", "BOOTSTRAP_OWNER"].map((name) => ({
+    name: `${name} in extraEnv`,
+    args: [...S3, "--set", `extraEnv[0].name=${name},extraEnv[0].value=x`],
+    error: `extraEnv: ${name} is reserved for the chart's init scripts`,
+  })),
+  {
+    name: "AWS_ENDPOINT in managed AWS",
+    args: [...ACK, "--set", "extraEnv[0].name=AWS_ENDPOINT,extraEnv[0].value=http://rustfs:9000"],
+    error: "extraEnv: AWS_ENDPOINT would change store.endpoint",
+  },
+  {
+    name: "AWS_EC2_METADATA_DISABLED=false in managed AWS",
+    args: [...ACK, "--set", "extraEnv[0].name=AWS_EC2_METADATA_DISABLED,extraEnv[0].value=false"],
+    error: "extraEnv: AWS_EC2_METADATA_DISABLED is managed by the chart",
+  },
+  {
+    name: "AWS_EC2_METADATA_DISABLED=true in managed AWS",
+    args: [...ACK, "--set", "extraEnv[0].name=AWS_EC2_METADATA_DISABLED,extraEnv[0].value=true"],
+    error: "extraEnv: AWS_EC2_METADATA_DISABLED is managed by the chart",
+  },
 ];
 
 interface EnvVar {
@@ -629,13 +919,18 @@ interface Container {
   readinessProbe?: { httpGet?: { path?: string } };
   env?: EnvVar[];
   resources?: { requests?: Record<string, string> };
-  volumeMounts?: { name: string; mountPath: string; subPath?: string }[];
+  volumeMounts?: { name: string; mountPath: string; subPath?: string; readOnly?: boolean }[];
+}
+interface ProjectedSource {
+  serviceAccountToken?: { audience?: string; expirationSeconds?: number; path?: string };
 }
 interface Volume {
   name: string;
   configMap?: { name: string; items?: { key: string; path: string }[] };
+  projected?: { sources?: ProjectedSource[] };
 }
 interface PodSpec {
+  serviceAccountName?: string;
   enableServiceLinks?: boolean;
   automountServiceAccountToken?: boolean;
   terminationGracePeriodSeconds?: number;
@@ -1032,39 +1327,398 @@ async function checkImageVersions(): Promise<string[]> {
   });
 }
 
-async function checkCloudStaging(): Promise<string[]> {
-  const args = [
-    "helm",
-    "template",
-    RELEASE,
-    CHART,
-    "-f",
-    join(CI_VALUES, "ack-nlb-values.yaml"),
-    ...apiFlags(ACK_APIS),
-  ];
-  const [staged, running] = await Promise.all([
-    must([...args, "--set", "cloud.aws.provisionOnly=true"], "stage EKS resources"),
-    must([...args, "--is-upgrade"], "start seshi after staging EKS resources"),
+const POD_IDENTITY_DIR = "/var/run/secrets/pods.eks.amazonaws.com/serviceaccount";
+const POD_IDENTITY_TOKEN = "eks-pod-identity-token";
+const POD_IDENTITY_TOKEN_FILE = `${POD_IDENTITY_DIR}/${POD_IDENTITY_TOKEN}`;
+const POD_IDENTITY_URI_V4 = "http://169.254.170.23/v1/credentials";
+const POD_IDENTITY_URI_V6 = "http://[fd00:ec2::23]/v1/credentials";
+
+function envOf(container: Container, name: string): string | undefined {
+  return container.env?.find((e) => e.name === name)?.value;
+}
+
+function assertPodIdentityPod(
+  what: string,
+  doc: Manifest,
+  expectedUri: string,
+  expectedSeshiContainers: string[],
+  expectedSkip: string[],
+): void {
+  const spec = podSpec(doc);
+  if (spec === undefined) throw new Error(`${what}: no podSpec`);
+  if (spec.automountServiceAccountToken !== false) {
+    throw new Error(`${what}: automountServiceAccountToken must be false`);
+  }
+  const volume = spec.volumes?.find((v) => v.name === POD_IDENTITY_TOKEN);
+  const sat = volume?.projected?.sources?.find((s) => s.serviceAccountToken)?.serviceAccountToken;
+  if (
+    sat?.audience !== "pods.eks.amazonaws.com" ||
+    sat.path !== POD_IDENTITY_TOKEN ||
+    sat.expirationSeconds !== 86400
+  ) {
+    throw new Error(`${what}: invalid Pod Identity volume: ${JSON.stringify(volume)}`);
+  }
+  const annotations =
+    doc.kind === "Pod"
+      ? (doc.metadata?.annotations ?? {})
+      : (doc.spec?.template?.metadata?.annotations ?? {});
+  const skip = (annotations["eks.amazonaws.com/skip-containers"] ?? "").split(",").filter(Boolean);
+  for (const name of expectedSkip) {
+    if (!skip.includes(name)) {
+      throw new Error(`${what}: eks.amazonaws.com/skip-containers missing ${name}: ${skip}`);
+    }
+  }
+  const containers = [...(spec.initContainers ?? []), ...spec.containers];
+  for (const expected of expectedSeshiContainers) {
+    if (!containers.some((c) => c.name === expected)) {
+      throw new Error(`${what}: missing expected container ${expected}`);
+    }
+  }
+  for (const container of containers) {
+    const isSeshi = expectedSeshiContainers.includes(container.name);
+    const hasUri = envOf(container, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    const hasTokenFile = envOf(container, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+    const hasImdsOff = envOf(container, "AWS_EC2_METADATA_DISABLED");
+    const mount = container.volumeMounts?.find((m) => m.name === POD_IDENTITY_TOKEN);
+    if (isSeshi) {
+      if (hasUri !== expectedUri) {
+        throw new Error(`${what}/${container.name}: expected URI ${expectedUri}, got ${hasUri}`);
+      }
+      if (hasTokenFile !== POD_IDENTITY_TOKEN_FILE) {
+        throw new Error(`${what}/${container.name}: unexpected token file ${hasTokenFile}`);
+      }
+      if (hasImdsOff !== "true") {
+        throw new Error(`${what}/${container.name}: AWS_EC2_METADATA_DISABLED is ${hasImdsOff}`);
+      }
+      if (mount?.mountPath !== POD_IDENTITY_DIR || mount.readOnly !== true) {
+        throw new Error(
+          `${what}/${container.name}: unexpected token mount ${JSON.stringify(mount)}`,
+        );
+      }
+    } else {
+      if (hasUri !== undefined || hasTokenFile !== undefined || mount !== undefined) {
+        throw new Error(`${what}/${container.name}: non-seshi container received Pod Identity`);
+      }
+    }
+  }
+}
+
+async function checkPodIdentity(scratch: string): Promise<string[]> {
+  const [ackNlb, ackLance, byoExistingSa, s3NoPi, s3SkipMerge] = await Promise.all([
+    must(
+      [
+        "helm",
+        "template",
+        RELEASE,
+        CHART,
+        "-f",
+        join(CI_VALUES, "ack-nlb-values.yaml"),
+        ...apiFlags(ACK_APIS),
+      ],
+      "single-step ACK install (IPv4)",
+    ),
+    must(
+      [
+        "helm",
+        "template",
+        RELEASE,
+        CHART,
+        "-f",
+        join(CI_VALUES, "ack-lance-values.yaml"),
+        ...apiFlags(ACK_APIS),
+      ],
+      "single-step ACK install (IPv6 + split roles)",
+    ),
+    must(
+      [
+        "helm",
+        "template",
+        RELEASE,
+        CHART,
+        ...S3,
+        "--set",
+        "store.region=us-west-2,store.endpoint=https://s3.us-west-2.amazonaws.com,store.credentials.podIdentity=ipv4,serviceAccount.create=false,serviceAccount.name=existing-sa,bootstrap.enabled=false",
+        "--set-json",
+        'extraContainers=[{"name":"metrics","image":"busybox:1"}]',
+      ],
+      "BYO Pod Identity with existing ServiceAccount and sidecar",
+    ),
+    must(
+      ["helm", "template", RELEASE, CHART, "-f", join(CI_VALUES, "s3-values.yaml")],
+      "static-key S3 without Pod Identity",
+    ),
+    must(
+      [
+        "helm",
+        "template",
+        RELEASE,
+        CHART,
+        ...S3,
+        "--set-json",
+        'podAnnotations={"eks.amazonaws.com/skip-containers":"sidecar"}',
+      ],
+      "non-Pod-Identity skip-containers merge on bootstrap",
+    ),
   ]);
-  const stagedDocs = manifests(staged);
+
+  // 1. Single-step ACK (IPv4): CRDs + Deployment + post-install Job all in one install.
+  const ackDocs = manifests(ackNlb);
   for (const kind of ["Bucket", "Role", "PodIdentityAssociation", "ServiceAccount"]) {
-    const doc = find(stagedDocs, kind, RELEASE);
+    const doc = find(ackDocs, kind, RELEASE);
     if (doc.metadata?.annotations?.["helm.sh/hook"]) {
       throw new Error(`${kind} must be owned by the release`);
     }
   }
-  if (stagedDocs.some((doc) => ["Deployment", "Job", "Pod"].includes(doc.kind ?? ""))) {
-    throw new Error("staging EKS resources started pods before Pod Identity was ready");
+  const ackDeploy = find(ackDocs, "Deployment", RELEASE);
+  assertPodIdentityPod(
+    "ack-nlb Deployment",
+    ackDeploy,
+    POD_IDENTITY_URI_V4,
+    ["seshi", "store-wait"],
+    ["seshi", "store-wait"],
+  );
+  const ackWait = podSpec(ackDeploy)?.initContainers?.find((c) => c.name === "store-wait");
+  if (envOf(ackWait ?? ({} as Container), "STORE_WAIT_SECONDS") !== "210") {
+    throw new Error("ack-nlb store-wait must wait 210s");
   }
-  const runningDocs = manifests(running);
-  find(runningDocs, "Deployment", RELEASE);
+  const ackJob = find(ackDocs, "Job", `${RELEASE}-bootstrap`);
+  if (ackJob.metadata?.annotations?.["helm.sh/hook"] !== "post-install") {
+    throw new Error("bootstrap Job hook must be post-install");
+  }
+  assertPodIdentityPod(
+    "ack-nlb Job",
+    ackJob,
+    POD_IDENTITY_URI_V4,
+    ["store", "reach", "admin-init"],
+    ["store", "reach", "check", "admin-init", "save"],
+  );
+  const ackReach = podSpec(ackJob)?.initContainers?.find((c) => c.name === "reach");
+  if (envOf(ackReach ?? ({} as Container), "STORE_WAIT_SECONDS") !== "210") {
+    throw new Error("ack-nlb bootstrap reach must wait 210s");
+  }
+
+  // 2. ACK IPv6 + split roles: both API and worker Deployments + Job use IPv6 endpoint.
+  const lanceDocs = manifests(ackLance);
+  for (const name of [RELEASE, `${RELEASE}-worker`]) {
+    assertPodIdentityPod(
+      `ack-lance Deployment/${name}`,
+      find(lanceDocs, "Deployment", name),
+      POD_IDENTITY_URI_V6,
+      ["seshi", "store-wait"],
+      ["seshi", "store-wait"],
+    );
+  }
+  assertPodIdentityPod(
+    "ack-lance Job",
+    find(lanceDocs, "Job", `${RELEASE}-bootstrap`),
+    POD_IDENTITY_URI_V6,
+    ["store", "reach", "admin-init"],
+    ["store", "reach", "check", "admin-init", "save"],
+  );
+
+  // 3. BYO existing ServiceAccount + AWS endpoint + sidecar (extraContainers).
+  const byoDocs = manifests(byoExistingSa);
+  if (byoDocs.some((d) => d.kind === "Job" || d.kind === "ServiceAccount")) {
+    throw new Error(
+      "BYO existing SA with bootstrap disabled must not render Job or ServiceAccount",
+    );
+  }
+  const byoDeploy = find(byoDocs, "Deployment", RELEASE);
+  if (podSpec(byoDeploy)?.serviceAccountName !== "existing-sa") {
+    throw new Error("BYO existing SA Deployment did not use existing-sa");
+  }
+  assertPodIdentityPod(
+    "BYO existing SA Deployment",
+    byoDeploy,
+    POD_IDENTITY_URI_V4,
+    ["seshi", "store-wait"],
+    ["seshi", "store-wait", "metrics"],
+  );
+
+  // 4. Non-Pod-Identity S3: never projects Pod Identity or store-wait; Job still skips check,save.
+  const s3Docs = manifests(s3NoPi);
+  const s3DeploySpec = podSpec(find(s3Docs, "Deployment", RELEASE));
   if (
-    find(runningDocs, "Job", "seshi-bootstrap").metadata?.annotations?.["helm.sh/hook"] !==
-    "post-install,post-upgrade"
+    s3DeploySpec?.initContainers?.some((c) => c.name === "store-wait") ||
+    s3DeploySpec?.volumes?.some((v) => v.name === POD_IDENTITY_TOKEN) ||
+    envOf(seshiContainer(find(s3Docs, "Deployment", RELEASE)), "AWS_CONTAINER_CREDENTIALS_FULL_URI")
   ) {
-    throw new Error("the staged EKS install cannot bootstrap on upgrade");
+    throw new Error("static-key S3 must never project Pod Identity");
   }
-  return [staged, running];
+  const s3Job = find(s3Docs, "Job", `${RELEASE}-bootstrap`);
+  const s3Reach = podSpec(s3Job)?.initContainers?.find((c) => c.name === "reach");
+  if (envOf(s3Reach ?? ({} as Container), "STORE_WAIT_SECONDS") !== "0") {
+    throw new Error("non-Pod-Identity bootstrap reach must not wait");
+  }
+  if (
+    s3Job.spec?.template?.metadata?.annotations?.["eks.amazonaws.com/skip-containers"] !==
+    "check,save"
+  ) {
+    throw new Error("non-Pod-Identity bootstrap Job must skip check,save");
+  }
+
+  // 5. Non-Pod-Identity skip-containers merge preserves user entry plus check,save, and
+  // chart checksum/* annotations win over user podAnnotations.
+  const mergedDocs = manifests(s3SkipMerge);
+  const mergedJob = find(mergedDocs, "Job", `${RELEASE}-bootstrap`);
+  if (
+    mergedJob.spec?.template?.metadata?.annotations?.["eks.amazonaws.com/skip-containers"] !==
+    "sidecar,check,save"
+  ) {
+    throw new Error("bootstrap Job did not merge eks.amazonaws.com/skip-containers cleanly");
+  }
+  const mergedTest = find(mergedDocs, "Pod", `${RELEASE}-test`);
+  if (
+    mergedTest.metadata?.annotations?.["eks.amazonaws.com/skip-containers"] !==
+    "sidecar,healthcheck"
+  ) {
+    throw new Error("helm test Pod did not merge eks.amazonaws.com/skip-containers cleanly");
+  }
+  const checksumBaseArgs = [
+    "helm",
+    "template",
+    RELEASE,
+    CHART,
+    ...S3,
+    "--set",
+    "store.credentials.accessKeyId=ak,store.credentials.secretAccessKey=sk",
+  ];
+  const [checksumBaseline, checksumCheck] = await Promise.all([
+    must(checksumBaseArgs, "chart checksum baseline"),
+    must(
+      [
+        ...checksumBaseArgs,
+        "--set-json",
+        'podAnnotations={"checksum/config":"spoofed","checksum/secret":"spoofed"}',
+      ],
+      "chart checksum annotations win over podAnnotations",
+    ),
+  ]);
+  const baselineAnns =
+    find(manifests(checksumBaseline), "Deployment", RELEASE).spec?.template?.metadata
+      ?.annotations ?? {};
+  const checksumAnns =
+    find(manifests(checksumCheck), "Deployment", RELEASE).spec?.template?.metadata?.annotations ??
+    {};
+  for (const key of ["checksum/config", "checksum/secret"]) {
+    if (!baselineAnns[key] || checksumAnns[key] !== baselineAnns[key]) {
+      throw new Error(
+        `podAnnotations overrode or dropped ${key}: got ${checksumAnns[key]}, want ${baselineAnns[key]}`,
+      );
+    }
+  }
+
+  // 6. Exercise the rendered reach script in Docker: permanent errors fail immediately;
+  // STORE_WAIT_SECONDS=0 fails on first try without waiting; transient store errors retry.
+  const reachScript = ackReach?.args?.[0];
+  const config = find(ackDocs, "ConfigMap", `${RELEASE}-config`).data?.["seshi.toml"];
+  if (!reachScript || !config || !ackReach) throw new Error("no reach script in ack-nlb");
+  await ensureImage(ackReach.image);
+  const dir = mkdtempSync(join(scratch, "reach-"));
+  chmodSync(dir, 0o755);
+  writeFileSync(join(dir, "seshi.toml"), config);
+  chmodSync(join(dir, "seshi.toml"), 0o644);
+  const baseDocker = [
+    "docker",
+    "run",
+    "--rm",
+    "--network",
+    "none",
+    "--read-only",
+    "--tmpfs",
+    "/tmp:mode=1777",
+    "--user",
+    "1000:999",
+    "-v",
+    `${dir}:/etc/seshi:ro`,
+    "-e",
+    "SESHI_CONFIG=/etc/seshi/seshi.toml",
+    "-e",
+    "STORE_URL=s3://example-seshi-sessions/production",
+  ];
+  const [permResult, noWait, transient] = await Promise.all([
+    (async () => {
+      const started = Date.now();
+      const res = await run([
+        ...baseDocker,
+        "-e",
+        "STORE_WAIT_SECONDS=30",
+        "-e",
+        "AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/irsa",
+        "-e",
+        "AWS_ROLE_ARN=arn:aws:iam::123456789012:role/x",
+        "--entrypoint",
+        "/bin/sh",
+        ackReach.image,
+        "-c",
+        reachScript,
+      ]);
+      return { ...res, elapsedMs: Date.now() - started };
+    })(),
+    run([
+      ...baseDocker,
+      "-e",
+      "STORE_WAIT_SECONDS=0",
+      "-e",
+      `AWS_CONTAINER_CREDENTIALS_FULL_URI=${POD_IDENTITY_URI_V4}`,
+      "-e",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE=/etc/hostname",
+      "-e",
+      "AWS_EC2_METADATA_DISABLED=true",
+      "--entrypoint",
+      "/bin/sh",
+      ackReach.image,
+      "-c",
+      reachScript,
+    ]),
+    run([
+      ...baseDocker,
+      "-e",
+      "STORE_WAIT_SECONDS=2",
+      "-e",
+      `AWS_CONTAINER_CREDENTIALS_FULL_URI=${POD_IDENTITY_URI_V4}`,
+      "-e",
+      "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE=/etc/hostname",
+      "-e",
+      "AWS_EC2_METADATA_DISABLED=true",
+      "--entrypoint",
+      "/bin/sh",
+      ackReach.image,
+      "-c",
+      reachScript,
+    ]),
+  ]);
+  if (
+    permResult.code === 0 ||
+    permResult.elapsedMs > 15_000 ||
+    !permResult.stderr.includes("AWS_WEB_IDENTITY_TOKEN_FILE")
+  ) {
+    throw new Error(
+      `reach permanent error check failed (code=${permResult.code}, ${permResult.elapsedMs}ms): ${permResult.stderr}`,
+    );
+  }
+  const storeErr = "cannot read s3://example-seshi-sessions/production";
+  const countErr = (s: string) => s.split(storeErr).length - 1;
+  if (
+    noWait.code === 0 ||
+    noWait.stderr.includes("waiting for store") ||
+    countErr(noWait.stderr) !== 1
+  ) {
+    throw new Error(
+      `reach STORE_WAIT_SECONDS=0 check failed (code=${noWait.code}): ${noWait.stderr}`,
+    );
+  }
+  if (
+    transient.code === 0 ||
+    !transient.stderr.includes("waiting for store") ||
+    countErr(transient.stderr) < 2
+  ) {
+    throw new Error(
+      `reach transient retry check failed (code=${transient.code}): ${transient.stderr}`,
+    );
+  }
+
+  return [ackNlb, ackLance, byoExistingSa, s3NoPi, s3SkipMerge, checksumBaseline, checksumCheck];
 }
 
 async function checkProbeAndServiceOverrides(): Promise<string[]> {
@@ -1197,6 +1851,7 @@ const NEW_KEYS = [
   "emptyDir",
   "podDisruptionBudget",
   "topologySpreadConstraints",
+  "store.credentials.podIdentity",
 ];
 
 /** Renders that must succeed, and what they must render: a release upgraded from 0.2.0 with
@@ -1300,6 +1955,12 @@ const NOTES: { name: string; args: string[]; warns: boolean; says?: string }[] =
     warns: true,
     says: "can return 503 index_building",
   },
+  {
+    name: "managed AWS with ACK",
+    args: ["-f", join(CI_VALUES, "ack-nlb-values.yaml"), ...apiFlags(ACK_APIS)],
+    warns: true,
+    says: "ACK is provisioning",
+  },
 ];
 
 /** NOTES.txt as `helm install` prints it. Helm 3 runs no `install --dry-run` without a cluster,
@@ -1316,7 +1977,7 @@ async function checkNotes(scratch: string): Promise<void> {
     const what = `NOTES.txt with ${notes.name}`;
     const out = await must(
       ["helm", "template", RELEASE, chart, "--show-only", "templates/notes-check.yaml"].concat(
-        S3,
+        notes.args.includes("-f") ? [] : S3,
         notes.args,
       ),
       what,
@@ -1334,10 +1995,14 @@ async function checkNotes(scratch: string): Promise<void> {
 
 const KUBE_API = "/var/run/secrets/kubernetes.io/serviceaccount";
 
-/** A key file named in a container's env must be mounted in that container, and in the bootstrap
- * Job the Kubernetes API token reaches the curl steps only, never seshi. */
+/** A key file named in a container's env must be mounted in that container, Pod Identity tokens
+ * must match a projected pods.eks.amazonaws.com volume, and in the bootstrap Job the Kubernetes
+ * API token reaches the curl steps only while AWS Pod Identity never reaches them. */
 function checkMounts(doc: Manifest, spec: PodSpec): void {
   const what = `${doc.kind} ${doc.metadata?.name}`;
+  if (spec.automountServiceAccountToken !== false) {
+    throw new Error(`${what} mounts the Kubernetes API token in every container`);
+  }
   const containers = [...(spec.initContainers ?? []), ...spec.containers];
   for (const container of containers) {
     const mounts = container.volumeMounts ?? [];
@@ -1345,15 +2010,67 @@ function checkMounts(doc: Manifest, spec: PodSpec): void {
     if (keyFile !== undefined && !mounts.some((m) => keyFile.startsWith(`${m.mountPath}/`))) {
       throw new Error(`${what}: ${container.name} names ${keyFile} but mounts nothing there`);
     }
+    const podIdFile = container.env?.find(
+      (e) => e.name === "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    )?.value;
+    if (podIdFile !== undefined) {
+      const matched = mounts.some((m) => {
+        const vol = spec.volumes?.find((v) => v.name === m.name);
+        return vol?.projected?.sources?.some(
+          (s) =>
+            s.serviceAccountToken?.audience === "pods.eks.amazonaws.com" &&
+            s.serviceAccountToken.path !== undefined &&
+            posix.join(m.mountPath, s.serviceAccountToken.path) === podIdFile,
+        );
+      });
+      if (!matched) {
+        throw new Error(
+          `${what}: ${container.name} names ${podIdFile} without a matching pods.eks.amazonaws.com token mount`,
+        );
+      }
+    }
     const token = mounts.some((m) => m.mountPath === KUBE_API);
-    if (doc.kind === "Job" && token === container.image.includes("/seshi")) {
-      throw new Error(
-        `${what}: ${container.name} ${token ? "gets" : "lacks"} the Kubernetes API token`,
-      );
+    if (doc.kind === "Job") {
+      const isSeshi = container.image.includes("/seshi");
+      if (token === isSeshi) {
+        throw new Error(
+          `${what}: ${container.name} ${token ? "gets" : "lacks"} the Kubernetes API token`,
+        );
+      }
+      if (
+        !isSeshi &&
+        (podIdFile !== undefined ||
+          mounts.some((m) => {
+            if (m.name === POD_IDENTITY_TOKEN) return true;
+            const vol = spec.volumes?.find((v) => v.name === m.name);
+            return vol?.projected?.sources?.some(
+              (s) => s.serviceAccountToken?.audience === "pods.eks.amazonaws.com",
+            );
+          }))
+      ) {
+        throw new Error(`${what}: ${container.name} must not receive the EKS Pod Identity token`);
+      }
     }
   }
-  if (doc.kind === "Job" && spec.automountServiceAccountToken !== false) {
-    throw new Error(`${what} mounts the Kubernetes API token in every container`);
+  if (doc.kind === "Job") {
+    const skip = (
+      doc.spec?.template?.metadata?.annotations?.["eks.amazonaws.com/skip-containers"] ?? ""
+    )
+      .split(",")
+      .filter(Boolean);
+    for (const curlStep of ["check", "save"]) {
+      if (!skip.includes(curlStep)) {
+        throw new Error(`${what}: eks.amazonaws.com/skip-containers must include ${curlStep}`);
+      }
+    }
+  }
+  if (doc.kind === "Pod" && doc.metadata?.name?.endsWith("-test")) {
+    const skip = (doc.metadata?.annotations?.["eks.amazonaws.com/skip-containers"] ?? "")
+      .split(",")
+      .filter(Boolean);
+    if (!skip.includes("healthcheck")) {
+      throw new Error(`${what}: eks.amazonaws.com/skip-containers must include healthcheck`);
+    }
   }
 }
 
@@ -1672,7 +2389,7 @@ if (import.meta.main) {
       mapLimit(files, CONCURRENCY, (file) => checkValues(file, scratch)),
       checkAwkwardInputs(),
       checkRenders(),
-      checkCloudStaging(),
+      checkPodIdentity(scratch),
       checkProbeAndServiceOverrides(),
       checkImageVersions(),
       checkBindingNames(),
@@ -1688,7 +2405,7 @@ if (import.meta.main) {
     console.log(`ok release names ${AWKWARD_RELEASES.join(", ")}; $ in store.url`);
     console.log("ok a 0.2.0 release with --reuse-values; worker.* overrides");
     console.log(`ok NOTES.txt: ${NOTES.length} search settings`);
-    console.log("ok staged EKS install, API probe defaults and Service class overrides");
+    console.log("ok single-step EKS Pod Identity, API probe defaults and Service class overrides");
     console.log("ok readiness and shutdown by image version; GKE binding names by identity");
     const rendered = [
       ...valuesRendered,

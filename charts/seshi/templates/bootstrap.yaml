@@ -1,7 +1,28 @@
-{{- if and .Values.bootstrap.enabled (not (include "seshi.folderStore" .)) (not (include "seshi.provisionOnly" .)) }}
-{{- $hook := ternary "post-install,post-upgrade" "post-install" (eq .Values.bootstrap.runOnUpgrade true) }}
+{{- if and .Values.bootstrap.enabled (not (include "seshi.folderStore" .)) }}
 {{- $name := include "seshi.bootstrapStatusName" . }}
 {{- $secret := include "seshi.bootstrapSecretName" . }}
+{{- $podIdentity := include "seshi.podIdentity" . }}
+{{- $annotations := deepCopy (.Values.podAnnotations | default dict) }}
+{{- if $podIdentity }}
+{{- $_ := set $annotations "eks.amazonaws.com/skip-containers" "store,reach,check,admin-init,save" }}
+{{- else }}
+{{- $existing := toString (get $annotations "eks.amazonaws.com/skip-containers" | default "") }}
+{{- $skip := list }}
+{{- if $existing }}
+{{- range splitList "," $existing }}
+{{- $item := trim . }}
+{{- if and $item (not (has $item $skip)) }}
+{{- $skip = append $skip $item }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range list "check" "save" }}
+{{- if not (has . $skip) }}
+{{- $skip = append $skip . }}
+{{- end }}
+{{- end }}
+{{- $_ := set $annotations "eks.amazonaws.com/skip-containers" (join "," $skip) }}
+{{- end }}
 {{- /* The Job runs as the server's service account when the chart made it, so workload identity
 (GKE, AKS) lets `seshi admin init` reach the bucket as the server does; only the seshi pod
 uses that account, and it mounts no token. An account the chart did not make (serviceAccount.name,
@@ -30,7 +51,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: {{ $hook }}
+    helm.sh/hook: post-install
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 automountServiceAccountToken: false
@@ -46,7 +67,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: {{ $hook }}
+    helm.sh/hook: post-install
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 rules:
@@ -74,7 +95,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: {{ $hook }}
+    helm.sh/hook: post-install
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
 roleRef:
@@ -94,7 +115,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: bootstrap
   annotations:
-    helm.sh/hook: {{ $hook }}
+    helm.sh/hook: post-install
     helm.sh/hook-weight: "0"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
@@ -102,10 +123,8 @@ spec:
   ttlSecondsAfterFinished: 3600
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml $annotations | nindent 8 }}
       labels:
         {{- include "seshi.releaseLabels" . | nindent 8 }}
         app.kubernetes.io/component: bootstrap
@@ -171,6 +190,8 @@ spec:
           env:
             {{- include "seshi.env" . | nindent 12 }}
             {{- toYaml $scriptEnv | nindent 12 }}
+            - name: STORE_WAIT_SECONDS
+              value: {{ ternary "210" "0" (ne $podIdentity "") | quote }}
           {{- with .Values.envFrom }}
           envFrom:
             {{- toYaml . | nindent 12 }}

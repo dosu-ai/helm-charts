@@ -18,6 +18,19 @@ when it is null or missing. */}}
 {{- $_ := set $pod $key $v }}
 {{- end }}
 {{- $emptyDir := $values.emptyDir | default dict }}
+{{- $podIdentity := include "seshi.podIdentity" $root }}
+{{- $annotations := deepCopy ($values.podAnnotations | default dict) }}
+{{- $_ := set $annotations "checksum/config" (include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum) }}
+{{- $_ := set $annotations "checksum/secret" (include (print $root.Template.BasePath "/secret.yaml") $root | sha256sum) }}
+{{- if $podIdentity }}
+{{- $skip := list "seshi" "store-wait" }}
+{{- range $values.extraContainers }}
+{{- if .name }}
+{{- $skip = append $skip (toString .name) }}
+{{- end }}
+{{- end }}
+{{- $_ := set $annotations "eks.amazonaws.com/skip-containers" (join "," $skip) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -55,11 +68,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum }}
-        checksum/secret: {{ include (print $root.Template.BasePath "/secret.yaml") $root | sha256sum }}
-        {{- with $values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- toYaml $annotations | nindent 8 }}
       labels:
         {{- include "seshi.releaseLabels" $root | nindent 8 }}
         app.kubernetes.io/component: {{ .component }}
@@ -83,6 +92,44 @@ spec:
       securityContext:
         {{- toYaml $values.podSecurityContext | nindent 8 }}
       terminationGracePeriodSeconds: {{ include "seshi.terminationGracePeriodSeconds" $root }}
+      {{- if $podIdentity }}
+      initContainers:
+        - name: store-wait
+          image: {{ include "seshi.image" $root | quote }}
+          imagePullPolicy: {{ $values.image.pullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              {{- include "seshi.bootstrapReach" $root | nindent 14 }}
+          env:
+            {{- include "seshi.env" $root | nindent 12 }}
+            - name: STORE_URL
+              value: {{ replace "$" "$$" $values.store.url | quote }}
+            - name: STORE_WAIT_SECONDS
+              value: "210"
+          {{- with $values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml $values.securityContext | nindent 12 }}
+          {{- with $pod.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/seshi
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- with include "seshi.storeVolumeMounts" $root | trim }}{{ . | nindent 12 }}{{ end }}
+            {{- with $values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- end }}
       containers:
         - name: seshi
           image: {{ include "seshi.image" $root | quote }}

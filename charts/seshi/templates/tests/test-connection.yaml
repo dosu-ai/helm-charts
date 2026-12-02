@@ -1,4 +1,20 @@
-{{- if not (include "seshi.provisionOnly" .) }}
+{{- $annotations := deepCopy (omit (.Values.podAnnotations | default dict) "helm.sh/hook" "helm.sh/hook-delete-policy") }}
+{{- $existing := toString (get $annotations "eks.amazonaws.com/skip-containers" | default "") }}
+{{- $skip := list }}
+{{- if $existing }}
+{{- range splitList "," $existing }}
+{{- $item := trim . }}
+{{- if and $item (not (has $item $skip)) }}
+{{- $skip = append $skip $item }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not (has "healthcheck" $skip) }}
+{{- $skip = append $skip "healthcheck" }}
+{{- end }}
+{{- $_ := set $annotations "helm.sh/hook" "test" }}
+{{- $_ := set $annotations "helm.sh/hook-delete-policy" "before-hook-creation,hook-succeeded" }}
+{{- $_ := set $annotations "eks.amazonaws.com/skip-containers" (join "," $skip) }}
 apiVersion: v1
 kind: Pod
 metadata:
@@ -7,11 +23,7 @@ metadata:
     {{- include "seshi.releaseLabels" . | nindent 4 }}
     app.kubernetes.io/component: test
   annotations:
-    helm.sh/hook: test
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-    {{- with omit (.Values.podAnnotations | default dict) "helm.sh/hook" "helm.sh/hook-delete-policy" }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- toYaml $annotations | nindent 4 }}
 spec:
   restartPolicy: Never
   enableServiceLinks: false
@@ -45,4 +57,3 @@ spec:
   tolerations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-{{- end }}

@@ -1,8 +1,10 @@
-# ACK with split roles and a shared LanceDB index moved to another prefix of the store's bucket,
-# behind an NLB with instance targets.
+# ACK with split roles, IPv6 EKS Pod Identity and a shared LanceDB index moved to another prefix
+# of the store's bucket, behind an NLB with instance targets.
 store:
   url: s3://example-seshi-sessions/production
   region: us-west-2
+  credentials:
+    podIdentity: ipv6
 cloud:
   aws:
     enabled: true

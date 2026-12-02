@@ -59,6 +59,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "podIdentity": { "type": "string", "enum": ["", "ipv4", "ipv6"] },
             "existingSecret": { "type": "string" },
             "keys": {
               "type": "object",
@@ -96,7 +97,6 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "runOnUpgrade": {"type": "boolean"},
         "enabled": { "type": "boolean" },
         "secretName": {
           "type": "string",
@@ -286,7 +286,6 @@
           "additionalProperties": false,
           "properties": {
             "enabled": {"type": "boolean"},
-            "provisionOnly": {"type": "boolean"},
             "clusterName": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"},
             "accountId": {"type": "string", "pattern": "^$|^[0-9]{12}$"},
             "partition": {"type": "string", "enum": ["aws", "aws-us-gov"]},
