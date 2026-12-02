@@ -773,9 +773,10 @@ config:
   `scan_rows` is not a hard cap: a filtered search scans every unindexed row while one of the
   table's scalar indexes is behind the full-text index, and any search does when seshi cannot
   read the index statistics. Size API pods for that work as well.
-  On EKS (S3) and GKE (GCS), with 24 clients uploading for 7 minutes, median search was 175 to
-  187 ms, and every upload was searchable 4.5 to 12 minutes after the uploads stopped, because a
-  compaction there takes 35 to 120 seconds.
+  On EKS (S3) and GKE (GCS), with 24 clients uploading for 7 minutes and the scale example's
+  former `search.lance.optimize: 5m`, median search was 175 to 187 ms, and every upload was
+  searchable 4.5 to 12 minutes after the uploads stopped, because a compaction there takes 35 to
+  120 seconds.
   [seshi search documentation](https://github.com/dosu-ai/seshi/blob/main/docs/search.md#a-shared-index-lancedb).
 - **Upgrading from chart 0.3.0** (seshi 0.29.0) rebuilds the index: seshi 0.36.1 reads a newer
   index format, so `GET /v1/search` answers `503 index_building` until the worker has read every
