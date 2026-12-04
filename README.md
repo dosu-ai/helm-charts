@@ -2,6 +2,11 @@
 
 Helm charts for Dosu's open-source servers.
 
+> **The seshi chart has moved.** Its source of truth is now
+> [`deploy/helm/seshi`](https://github.com/dosu-ai/seshi/tree/main/deploy/helm/seshi) in the seshi
+> repository, which publishes it to the same address, `oci://ghcr.io/dosu-ai/charts/seshi`.
+> Send changes there; `charts/seshi` here is no longer updated.
+
 | Chart | Runs | Install |
 |---|---|---|
 | [seshi](charts/seshi) | The [seshi](https://github.com/dosu-ai/seshi) session store server | `oci://ghcr.io/dosu-ai/charts/seshi` ([install](charts/seshi/README.md#install)) |
